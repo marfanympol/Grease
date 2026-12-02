@@ -1,0 +1,35 @@
+## Interface: 16001
+## Title: Addon de la grasa
+## Notes: Azeroth Commerce Authority planner, profession levelling and flips between the neutral and faction Auction Houses, from its own Auction House scans (TSM optional).
+## Notes-esES: Planificador de la Azeroth Commerce Authority, subida de profesiones y flips entre la casa neutral y la de tu facción, con sus propios escaneos de la casa de subastas (TSM opcional).
+## Notes-esMX: Planificador de la Azeroth Commerce Authority, subida de profesiones y flips entre la casa neutral y la de tu facción, con sus propios escaneos de la casa de subastas (TSM opcional).
+## Author: Rey de la grasa
+## Version: 2.4.0
+## OptionalDeps: TradeSkillMaster, TomTom
+## SavedVariables: AddonDeLaGrasaDB
+## SavedVariablesPerCharacter: AddonDeLaGrasaCharDB
+## AddonCompartmentFunc: AddonDeLaGrasa_OnAddonCompartmentClick
+## IconTexture: Interface\Icons\INV_Crate_01
+
+Locales.lua
+Data.lua
+Core.lua
+Scan.lua
+Inventory.lua
+Map.lua
+Plan.lua
+ProfData.lua
+ProfForever.lua
+ProfEnchanting.lua
+ProfGame.lua
+Professions.lua
+ItemIndex.lua
+Community.lua
+Market.lua
+Insights.lua
+Chart.lua
+UI.lua
+Route.lua
+RouteMap.lua
+Buy.lua
+Minimap.lua
