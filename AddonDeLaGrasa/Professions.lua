@@ -1106,6 +1106,165 @@ function Prof.Choose(candidates, CostAt, from, to, result, forced)
     return last
 end
 
+--- Shopping list for a list of plan steps: materials (intermediates expanded into what they
+-- are made from), crafted materials and recipes to buy. `to` is the plan's target skill.
+local function Shopping(key, steps, to, options)
+    local shopping = {}
+    -- shopping list, intermediates expanded into what they are made from
+    -- Market prices, not the character-mode discount, decide what is crafted: the discount
+    -- only steers which recipes are chosen.
+    local savedFactor = {}
+    for itemID, factor in pairs(priceFactor) do
+        savedFactor[itemID] = factor
+        priceFactor[itemID] = nil
+    end
+    Prof.WipePrices()
+
+    local need = {}
+    local spare = {} -- crafted materials the character already has, not yet given to a step
+    local function Spare(itemID)
+        if spare[itemID] == nil then spare[itemID] = options.owned and options.owned(itemID) or 0 end
+        return spare[itemID]
+    end
+    local function Entry(itemID)
+        local entry = need[itemID]
+        if not entry then
+            entry = { id = itemID, quantity = 0, full = 0, parents = {} }
+            need[itemID] = entry
+        end
+        return entry
+    end
+    -- quantity: what is still needed; full: what it would take if nothing had been crafted yet.
+    -- skill: what the character has when it crafts, so only what it can craft by then is crafted.
+    -- parent: the crafted material this one goes into.
+    local made = {} -- items earlier plan steps crafted while levelling, not used yet
+    local function Add(itemID, quantity, full, depth, skill, parent)
+        local _, how, via = UnitPrice(key, itemID, depth, skill)
+        local entry = Entry(itemID)
+        if parent and not entry.parents[parent] then
+            entry.parents[parent] = true
+            entry.parents[#entry.parents + 1] = parent
+        end
+        -- made by an earlier step of the plan: neither bought nor crafted again
+        local fromSteps = min(made[itemID] or 0, quantity)
+        if fromSteps > 0 then
+            made[itemID] = made[itemID] - fromSteps
+            entry.fromSteps = (entry.fromSteps or 0) + fromSteps
+            quantity, full = quantity - fromSteps, max(0, full - fromSteps)
+            if quantity < 0.001 and full < 0.001 then return end
+        end
+        if how == "craft" and via then
+            -- what the character already crafted is used first; only the rest is made from scratch
+            local used = min(Spare(itemID), quantity)
+            spare[itemID] = spare[itemID] - used
+            entry.via = via
+            entry.craftNeed = (entry.craftNeed or 0) + quantity
+            entry.craftUsed = (entry.craftUsed or 0) + used
+            for _, reagent in ipairs(via.reagents) do
+                Add(reagent.id, (quantity - used) / via.yield * reagent.count, full / via.yield * reagent.count,
+                    depth + 1, skill, itemID)
+            end
+            return
+        end
+        entry.quantity = entry.quantity + quantity
+        entry.full = entry.full + full
+        entry.how = how
+    end
+    for _, step in ipairs(steps) do
+        if step.kind == "craft" then
+            for _, reagent in ipairs(step.recipe.reagents) do
+                local count = reagent.count * step.crafts
+                Add(reagent.id, count, count, 1, step.from)
+                if step.recipe.disenchant then Entry(reagent.id).disenchant = true end
+            end
+            -- what this step makes (or disenchants into) can feed the steps after it
+            for _, out in ipairs(Outputs(step.recipe)) do
+                made[out.id] = (made[out.id] or 0) + step.crafts * out.count
+            end
+        elseif step.kind == "tool" then
+            -- a runed rod: its materials, or the rod itself when it is bought
+            if step.recipe then
+                for _, reagent in ipairs(step.recipe.reagents) do
+                    Add(reagent.id, reagent.count, reagent.count, 1, step.from, step.item)
+                end
+            else
+                Add(step.item, 1, 1, 1, step.from)
+            end
+        end
+    end
+
+    local bought, crafted = {}, {}
+    for itemID, entry in pairs(need) do
+        local name = Prof.ItemName(itemID)
+        if entry.full > 0.001 then
+            -- bought (or vendor) material. Crossed out when everything it was for is already crafted.
+            local crossed = entry.quantity < 0.001
+            local quantity = crossed and ceil(entry.full - 0.001) or ceil(entry.quantity - 0.001)
+            -- full market price: what is owned is already left out of toBuy, so it must not be
+            -- discounted a second time by priceFactor
+            local unit = BuyPrice(itemID)
+            local have = options.owned and options.owned(itemID) or 0
+            local toBuy = crossed and 0 or max(0, quantity - have)
+            local row = {
+                id = itemID, name = name, quantity = quantity, have = have, toBuy = toBuy,
+                unit = unit, cost = unit and unit * toBuy or nil, how = entry.how, crossed = crossed or nil,
+                faded = crossed or nil, parents = #entry.parents > 0 and entry.parents or nil,
+                disenchant = entry.disenchant,
+            }
+            shopping[#shopping + 1] = row
+            bought[itemID] = row
+        end
+        if entry.craftNeed or entry.fromSteps then
+            -- a material crafted on the way: its own row, Need = how many are still to craft
+            -- besides what the character already has and what the levelling steps make
+            local fromSteps = floor((entry.fromSteps or 0) + 0.001)
+            local used = floor((entry.craftUsed or 0) + 0.001)
+            local rest = entry.craftNeed and max(0, ceil(entry.craftNeed - (entry.craftUsed or 0) - 0.001)) or 0
+            local via = entry.via or Recipes(key).byProduct[itemID]
+            local row = {
+                id = itemID, name = name, kind = "craft", how = "craft",
+                quantity = rest, total = rest + used + fromSteps, used = used, fromSteps = fromSteps,
+                have = options.owned and options.owned(itemID) or 0, toBuy = 0,
+                unit = UnitPrice(key, itemID, 1, to - 1),
+                fromDisenchant = not via or nil, -- no recipe makes it: the disenchanting steps do
+                firstReagent = via and via.reagents[1] and via.reagents[1].id,
+                parents = #entry.parents > 0 and entry.parents or nil,
+            }
+            shopping[#shopping + 1] = row
+            crafted[itemID] = row
+        end
+    end
+    -- a crafted material is listed right under the first material it is made from
+    for _, row in pairs(crafted) do
+        row.under = row.firstReagent and (bought[row.firstReagent] or crafted[row.firstReagent]) or nil
+        row.firstReagent = nil
+    end
+    -- recipes bought on the Auction House (world drops): a row each until the character has
+    -- learned them; a recipe already in the bags is shown as owned, nothing left to buy
+    -- (recipes sold by a vendor get a row too, to say where; they are bought there, not here)
+    for _, step in ipairs(steps) do
+        local recipe = step.recipe
+        if step.kind == "craft" and step.firstUse and (recipe.source == "drop" or recipe.source == "vendor")
+            and recipe.recipeItem and not recipe.known then
+            local have = options.owned and options.owned(recipe.recipeItem) or 0
+            local toBuy = have > 0 and 0 or 1
+            local vendor = recipe.source == "vendor"
+            local unit = vendor and recipe.vendorCost or ns.Price(recipe.recipeItem, ns.db.sourceListing)
+            shopping[#shopping + 1] = {
+                id = recipe.recipeItem, name = Prof.ItemName(recipe.recipeItem), kind = "recipe",
+                how = vendor and "vendor" or "ah", recipe = recipe,
+                quantity = 1, have = have, toBuy = toBuy, unit = unit, cost = unit and unit * toBuy or nil,
+                forStep = step.name, forSkill = step.from,
+            }
+            step.learnRow = true -- its price is counted on the shopping list, not again as a learn cost
+        end
+    end
+
+    for itemID, factor in pairs(savedFactor) do priceFactor[itemID] = factor end
+    Prof.WipePrices()
+    return shopping
+end
+
 --- Steps, training reminders and shopping list from the recipe chosen for every point.
 function Prof.Build(key, from, to, last, options, result, candidates, CostAt, perPoint)
     -- group consecutive points into steps
@@ -1211,158 +1370,7 @@ function Prof.Build(key, from, to, last, options, result, candidates, CostAt, pe
     end
     result.steps = final
 
-    -- shopping list, intermediates expanded into what they are made from
-    -- Market prices, not the character-mode discount, decide what is crafted: the discount
-    -- only steers which recipes are chosen.
-    local savedFactor = {}
-    for itemID, factor in pairs(priceFactor) do
-        savedFactor[itemID] = factor
-        priceFactor[itemID] = nil
-    end
-    Prof.WipePrices()
-
-    local need = {}
-    local spare = {} -- crafted materials the character already has, not yet given to a step
-    local function Spare(itemID)
-        if spare[itemID] == nil then spare[itemID] = options.owned and options.owned(itemID) or 0 end
-        return spare[itemID]
-    end
-    local function Entry(itemID)
-        local entry = need[itemID]
-        if not entry then
-            entry = { id = itemID, quantity = 0, full = 0, parents = {} }
-            need[itemID] = entry
-        end
-        return entry
-    end
-    -- quantity: what is still needed; full: what it would take if nothing had been crafted yet.
-    -- skill: what the character has when it crafts, so only what it can craft by then is crafted.
-    -- parent: the crafted material this one goes into.
-    local made = {} -- items earlier plan steps crafted while levelling, not used yet
-    local function Add(itemID, quantity, full, depth, skill, parent)
-        local _, how, via = UnitPrice(key, itemID, depth, skill)
-        local entry = Entry(itemID)
-        if parent and not entry.parents[parent] then
-            entry.parents[parent] = true
-            entry.parents[#entry.parents + 1] = parent
-        end
-        -- made by an earlier step of the plan: neither bought nor crafted again
-        local fromSteps = min(made[itemID] or 0, quantity)
-        if fromSteps > 0 then
-            made[itemID] = made[itemID] - fromSteps
-            entry.fromSteps = (entry.fromSteps or 0) + fromSteps
-            quantity, full = quantity - fromSteps, max(0, full - fromSteps)
-            if quantity < 0.001 and full < 0.001 then return end
-        end
-        if how == "craft" and via then
-            -- what the character already crafted is used first; only the rest is made from scratch
-            local used = min(Spare(itemID), quantity)
-            spare[itemID] = spare[itemID] - used
-            entry.via = via
-            entry.craftNeed = (entry.craftNeed or 0) + quantity
-            entry.craftUsed = (entry.craftUsed or 0) + used
-            for _, reagent in ipairs(via.reagents) do
-                Add(reagent.id, (quantity - used) / via.yield * reagent.count, full / via.yield * reagent.count,
-                    depth + 1, skill, itemID)
-            end
-            return
-        end
-        entry.quantity = entry.quantity + quantity
-        entry.full = entry.full + full
-        entry.how = how
-    end
-    for _, step in ipairs(result.steps) do
-        if step.kind == "craft" then
-            for _, reagent in ipairs(step.recipe.reagents) do
-                local count = reagent.count * step.crafts
-                Add(reagent.id, count, count, 1, step.from)
-                if step.recipe.disenchant then Entry(reagent.id).disenchant = true end
-            end
-            -- what this step makes (or disenchants into) can feed the steps after it
-            for _, out in ipairs(Outputs(step.recipe)) do
-                made[out.id] = (made[out.id] or 0) + step.crafts * out.count
-            end
-        elseif step.kind == "tool" then
-            -- a runed rod: its materials, or the rod itself when it is bought
-            if step.recipe then
-                for _, reagent in ipairs(step.recipe.reagents) do
-                    Add(reagent.id, reagent.count, reagent.count, 1, step.from, step.item)
-                end
-            else
-                Add(step.item, 1, 1, 1, step.from)
-            end
-        end
-    end
-
-    local bought, crafted = {}, {}
-    for itemID, entry in pairs(need) do
-        local name = Prof.ItemName(itemID)
-        if entry.full > 0.001 then
-            -- bought (or vendor) material. Crossed out when everything it was for is already crafted.
-            local crossed = entry.quantity < 0.001
-            local quantity = crossed and ceil(entry.full - 0.001) or ceil(entry.quantity - 0.001)
-            -- full market price: what is owned is already left out of toBuy, so it must not be
-            -- discounted a second time by priceFactor
-            local unit = BuyPrice(itemID)
-            local have = options.owned and options.owned(itemID) or 0
-            local toBuy = crossed and 0 or max(0, quantity - have)
-            local row = {
-                id = itemID, name = name, quantity = quantity, have = have, toBuy = toBuy,
-                unit = unit, cost = unit and unit * toBuy or nil, how = entry.how, crossed = crossed or nil,
-                faded = crossed or nil, parents = #entry.parents > 0 and entry.parents or nil,
-                disenchant = entry.disenchant,
-            }
-            result.shopping[#result.shopping + 1] = row
-            bought[itemID] = row
-        end
-        if entry.craftNeed or entry.fromSteps then
-            -- a material crafted on the way: its own row, Need = how many are still to craft
-            -- besides what the character already has and what the levelling steps make
-            local fromSteps = floor((entry.fromSteps or 0) + 0.001)
-            local used = floor((entry.craftUsed or 0) + 0.001)
-            local rest = entry.craftNeed and max(0, ceil(entry.craftNeed - (entry.craftUsed or 0) - 0.001)) or 0
-            local via = entry.via or Recipes(key).byProduct[itemID]
-            local row = {
-                id = itemID, name = name, kind = "craft", how = "craft",
-                quantity = rest, total = rest + used + fromSteps, used = used, fromSteps = fromSteps,
-                have = options.owned and options.owned(itemID) or 0, toBuy = 0,
-                unit = UnitPrice(key, itemID, 1, to - 1),
-                fromDisenchant = not via or nil, -- no recipe makes it: the disenchanting steps do
-                firstReagent = via and via.reagents[1] and via.reagents[1].id,
-                parents = #entry.parents > 0 and entry.parents or nil,
-            }
-            result.shopping[#result.shopping + 1] = row
-            crafted[itemID] = row
-        end
-    end
-    -- a crafted material is listed right under the first material it is made from
-    for _, row in pairs(crafted) do
-        row.under = row.firstReagent and (bought[row.firstReagent] or crafted[row.firstReagent]) or nil
-        row.firstReagent = nil
-    end
-    -- recipes bought on the Auction House (world drops): a row each until the character has
-    -- learned them; a recipe already in the bags is shown as owned, nothing left to buy
-    -- (recipes sold by a vendor get a row too, to say where; they are bought there, not here)
-    for _, step in ipairs(result.steps) do
-        local recipe = step.recipe
-        if step.kind == "craft" and step.firstUse and (recipe.source == "drop" or recipe.source == "vendor")
-            and recipe.recipeItem and not recipe.known then
-            local have = options.owned and options.owned(recipe.recipeItem) or 0
-            local toBuy = have > 0 and 0 or 1
-            local vendor = recipe.source == "vendor"
-            local unit = vendor and recipe.vendorCost or ns.Price(recipe.recipeItem, ns.db.sourceListing)
-            result.shopping[#result.shopping + 1] = {
-                id = recipe.recipeItem, name = Prof.ItemName(recipe.recipeItem), kind = "recipe",
-                how = vendor and "vendor" or "ah", recipe = recipe,
-                quantity = 1, have = have, toBuy = toBuy, unit = unit, cost = unit and unit * toBuy or nil,
-                forStep = step.name, forSkill = step.from,
-            }
-            step.learnRow = true -- its price is counted on the shopping list, not again as a learn cost
-        end
-    end
-
-    for itemID, factor in pairs(savedFactor) do priceFactor[itemID] = factor end
-    Prof.WipePrices()
+    result.shopping = Shopping(key, result.steps, to, options)
     table.sort(result.shopping, function(a, b) return (a.cost or 0) > (b.cost or 0) end)
     result.toBuy, result.learnTotal = 0, 0
     for _, entry in ipairs(result.shopping) do result.toBuy = result.toBuy + (entry.cost or 0) end

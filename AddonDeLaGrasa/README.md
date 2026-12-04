@@ -16,7 +16,7 @@ La ventana tiene una barra lateral con cuatro secciones: **Comercio** (todo lo d
 
 ### Profesiones
 
-Elige una profesión a la izquierda (se lee tu nivel actual) y hasta qué umbral quieres subir: 75, 150, 225 o 300.
+Elige una profesión a la izquierda (se lee tu nivel actual) y hasta qué umbral quieres subir: 75, 150, 225 o 300. En la lista de la compra puedes apuntar a cualquier otro nivel: escríbelo en la casilla **Subir hasta**, arrastra la barra (o usa la rueda del ratón sobre ella) o usa -/+ (con Mayús, de 10 en 10). La lista, los pasos y el coste se recalculan para ese nivel.
 
 - **Pasos**: qué receta fabricar en cada tramo de nivel, cuántas veces, cuánto cuesta cada una y el acumulado. Incluye recordatorios para entrenar el siguiente rango y avisa de las recetas que no da el instructor. Debajo de cada paso se ve lo que pide aparte de materiales: el vendedor de la receta (y el Favor del mercader que cuesta), si la receta tiene tiempo de espera, y las herramientas o el yunque y la forja que pide el juego (se leen al abrir la ventana de la profesión).
 - **Detalles de un paso** (clic en el paso): qué necesita, de dónde sale la receta (vendedor, misión, botín, objeto), los PNJ a los que ir con sus coordenadas, un botón **Marcar** que pone un punto en el mapa (con TomTom si lo tienes) y enlaces a Wowhead para copiar. Debajo, **otras recetas para esos mismos puntos**, de la más barata a la más cara, con lo que costaría cada una y hasta dónde llega; **Usar** fija esa receta en ese tramo y el resto del plan se recalcula alrededor. **Volver al más barato** deshace tus elecciones. En los pasos de entrenar, la lista son los instructores de tu facción con sus coordenadas.

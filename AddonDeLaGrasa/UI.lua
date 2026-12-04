@@ -2377,8 +2377,117 @@ local function BuildProfPage()
                 estimate = entry.unit } })
         end },
     }
-    page.shop = CreateList(page, shopColumns, PROF_LIST_HEIGHT, PROF_WIDTH, 42)
-    page.shop:SetPoint("TOPLEFT", PROF_X, -PROF_LIST_Y)
+    -- shopping view toolbar: the skill this buy aims for (slider, typed number, -/+)
+    local AIM_H = 34
+    local aim = CreateFrame("Frame", nil, page)
+    aim:SetPoint("TOPLEFT", PROF_X, -PROF_LIST_Y)
+    aim:SetSize(PROF_WIDTH, AIM_H - 6)
+    local aimBg = Rounded(aim, "BACKGROUND", COLOR.panel, 0, true)
+    aimBg:SetAllPoints()
+    AddBorder(aim, COLOR.border, true)
+    page.aim = aim
+
+    local function SetAim(value)
+        local key = ns.db.profKey
+        local low, high = page.aimLow or 2, page.aimHigh or 300
+        value = floor(tonumber(value) or high)
+        profTo[key] = max(low, min(high, value))
+        UI.Refresh()
+    end
+
+    local aimLabel = Text(aim, "Small")
+    aimLabel:SetPoint("LEFT", 12, 0)
+    aimLabel:SetText(L.PROF_AIM)
+
+    local minus = CreateButton(aim, "-", 24, function()
+        SetAim((page.aimValue or 300) - (IsShiftKeyDown and IsShiftKeyDown() and 10 or 1))
+    end)
+    minus:SetHeight(22)
+    minus:SetPoint("LEFT", aimLabel, "RIGHT", 10, 0)
+
+    local aimBox = CreateFrame("EditBox", nil, aim)
+    aimBox:SetSize(48, 22)
+    aimBox:SetPoint("LEFT", minus, "RIGHT", 4, 0)
+    aimBox:SetAutoFocus(false)
+    aimBox:SetNumeric(true)
+    aimBox:SetMaxLetters(3)
+    aimBox:SetFontObject("ChatFontNormal")
+    aimBox:SetJustifyH("CENTER")
+    local aimBoxBg = Rounded(aimBox, "BACKGROUND", COLOR.raised, 0, true)
+    aimBoxBg:SetAllPoints()
+    AddBorder(aimBox, { 1, 1, 1, 0.14 }, true)
+    aimBox:SetScript("OnEnterPressed", function(self)
+        self:ClearFocus()
+        SetAim(self:GetText())
+    end)
+    aimBox:SetScript("OnEditFocusLost", function(self)
+        if tonumber(self:GetText()) ~= page.aimValue then SetAim(self:GetText()) end
+    end)
+    aimBox:SetScript("OnEscapePressed", function(self)
+        self:SetText(tostring(page.aimValue or ""))
+        self:ClearFocus()
+    end)
+    page.aimBox = aimBox
+
+    local plus = CreateButton(aim, "+", 24, function()
+        SetAim((page.aimValue or 300) + (IsShiftKeyDown and IsShiftKeyDown() and 10 or 1))
+    end)
+    plus:SetHeight(22)
+    plus:SetPoint("LEFT", aimBox, "RIGHT", 4, 0)
+    for _, button in ipairs({ minus, plus }) do
+        button:HookScript("OnEnter", function(self)
+            if not GameTooltip then return end
+            GameTooltip:SetOwner(self, "ANCHOR_TOP")
+            GameTooltip:AddLine(L.PROF_AIM, 1, 1, 1)
+            GameTooltip:AddLine(L.PROF_AIM_TT, COLOR.dim[1], COLOR.dim[2], COLOR.dim[3], true)
+            GameTooltip:Show()
+        end)
+        button:HookScript("OnLeave", function() if GameTooltip then GameTooltip:Hide() end end)
+    end
+
+    -- the slider: dragging shows the number, letting go plans to it
+    page.aimLowText = Text(aim, "Small")
+    page.aimLowText:SetPoint("LEFT", plus, "RIGHT", 14, 0)
+    local bar = CreateFrame("Slider", nil, aim)
+    bar:SetOrientation("HORIZONTAL")
+    bar:SetSize(300, 14)
+    bar:SetPoint("LEFT", plus, "RIGHT", 44, 0)
+    local barTrack = Fill(bar, "BACKGROUND", { 1, 1, 1, 0.08 })
+    barTrack:SetPoint("LEFT")
+    barTrack:SetPoint("RIGHT")
+    barTrack:SetHeight(4)
+    local barThumb = bar:CreateTexture(nil, "ARTWORK")
+    barThumb:SetTexture(WHITE)
+    barThumb:SetVertexColor(COLOR.accent[1], COLOR.accent[2], COLOR.accent[3], 1)
+    barThumb:SetSize(10, 14)
+    bar:SetThumbTexture(barThumb)
+    bar:SetMinMaxValues(2, 300)
+    bar:SetValueStep(1)
+    if bar.SetObeyStepOnDrag then bar:SetObeyStepOnDrag(true) end
+    bar:EnableMouseWheel(true)
+    bar:SetScript("OnValueChanged", function(self, value)
+        if page.aimSyncing then return end
+        value = floor((value or 0) + 0.5)
+        if not aimBox:HasFocus() then aimBox:SetText(tostring(value)) end
+        if not self.dragging then SetAim(value) end
+    end)
+    bar:SetScript("OnMouseDown", function(self) self.dragging = true end)
+    bar:SetScript("OnMouseUp", function(self)
+        self.dragging = nil
+        SetAim(floor((self:GetValue() or 0) + 0.5))
+    end)
+    bar:SetScript("OnMouseWheel", function(_, delta) SetAim((page.aimValue or 300) + delta) end)
+    page.aimBar = bar
+    page.aimHighText = Text(aim, "Small")
+    page.aimHighText:SetPoint("LEFT", bar, "RIGHT", 8, 0)
+
+    page.aimInfo = Text(aim, "Small", "RIGHT")
+    page.aimInfo:SetPoint("RIGHT", -12, 0)
+    page.aimInfo:SetPoint("LEFT", page.aimHighText, "RIGHT", 12, 0)
+    page.aimInfo:SetWordWrap(false)
+
+    page.shop = CreateList(page, shopColumns, PROF_LIST_HEIGHT - AIM_H, PROF_WIDTH, 42)
+    page.shop:SetPoint("TOPLEFT", PROF_X, -(PROF_LIST_Y + AIM_H))
     page.shop.sortKey, page.shop.sortAscending = "cost", false
     page.shop.onEnter = ShopTooltip
 
@@ -2460,6 +2569,18 @@ local function RefreshProf()
         chip:SetAlpha(usable and 1 or 0.4)
     end
     for _, chip in ipairs(page.viewChips) do chip:SetActive(chip.view == profView) end
+
+    -- the shopping toolbar shows the same target, any skill between the start and the cap
+    local aimHigh = character and min(300, levelCap) or 300
+    page.aimLow, page.aimHigh, page.aimValue = min(from + 1, aimHigh), aimHigh, to
+    page.aimSyncing = true
+    page.aimBar:SetMinMaxValues(page.aimLow, max(page.aimLow, aimHigh))
+    page.aimBar:SetValue(to)
+    page.aimSyncing = nil
+    if not page.aimBox:HasFocus() then page.aimBox:SetText(tostring(to)) end
+    page.aimLowText:SetText(tostring(page.aimLow))
+    page.aimHighText:SetText(tostring(aimHigh))
+    page.aimInfo:SetText("")
 
     if from >= 300 or (character and from >= levelCap) then
         profPlan = nil
@@ -2575,6 +2696,9 @@ local function RefreshProf()
         local empty = ns.HasPrices() and format(L.PROF_BLOCKED, from) or L.NO_PRICES
         page.steps:SetData(profPlan.steps, empty)
         page.shop:SetData(profPlan.shopping, empty)
+        if #profPlan.steps > 0 then
+            page.aimInfo:SetText(format(L.PROF_AIM_INFO, profPlan.blockedAt or to, profPlan.crafts, ns.Money(profPlan.spend)))
+        end
     end
     -- the line under the list says where "Have" comes from
     if character then
@@ -2605,9 +2729,11 @@ local function RefreshProf()
     if profView == "steps" then
         page.steps:Show()
         page.shop:Hide()
+        page.aim:Hide()
     else
         page.steps:Hide()
         page.shop:Show()
+        page.aim:Show()
     end
 end
 
