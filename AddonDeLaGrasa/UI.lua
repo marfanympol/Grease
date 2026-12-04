@@ -1508,6 +1508,7 @@ local PROF_SIDE = 218
 local PROF_X = PAD + PROF_SIDE + 12
 local PROF_WIDTH = LIST_WIDTH - PROF_SIDE - 12
 local PROF_LIST_Y = 68
+local AIM_H = 34 -- the "aim for skill" bar above the steps and shopping lists
 local PROF_LIST_HEIGHT = HEIGHT - PAGE_TOP - PROF_LIST_Y - FOOTER_HEIGHT - 12 - 22
 local profView = "steps"
 local profFrom = {} -- [profession key] = start typed by the player
@@ -2050,8 +2051,8 @@ local function BuildProfPage()
             return step.running and (DIM_HEX .. ns.Money(step.running) .. "|r") or ""
         end },
     }
-    page.steps = CreateList(page, stepColumns, PROF_LIST_HEIGHT, PROF_WIDTH, 42)
-    page.steps:SetPoint("TOPLEFT", PROF_X, -PROF_LIST_Y)
+    page.steps = CreateList(page, stepColumns, PROF_LIST_HEIGHT - AIM_H, PROF_WIDTH, 42)
+    page.steps:SetPoint("TOPLEFT", PROF_X, -(PROF_LIST_Y + AIM_H))
     page.steps.onEnter = ProfStepTooltip
     page.steps.onClick = function(step) page.ShowDetails(step) end
 
@@ -2377,8 +2378,7 @@ local function BuildProfPage()
                 estimate = entry.unit } })
         end },
     }
-    -- shopping view toolbar: the skill this buy aims for (slider, typed number, -/+)
-    local AIM_H = 34
+    -- toolbar shared by both views: the skill the plan aims for (slider, typed number, -/+)
     local aim = CreateFrame("Frame", nil, page)
     aim:SetPoint("TOPLEFT", PROF_X, -PROF_LIST_Y)
     aim:SetSize(PROF_WIDTH, AIM_H - 6)
@@ -2729,11 +2729,9 @@ local function RefreshProf()
     if profView == "steps" then
         page.steps:Show()
         page.shop:Hide()
-        page.aim:Hide()
     else
         page.steps:Hide()
         page.shop:Show()
-        page.aim:Show()
     end
 end
 
