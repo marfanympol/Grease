@@ -121,6 +121,20 @@ local function Schematic(recipeID)
     return product, max(1, yield), reagents
 end
 
+--- What a recipe needs besides its reagents (tools, an anvil or forge nearby...), as the game
+-- names it: { "Blacksmith Hammer", "Anvil" }, or nil when nothing or the game does not say.
+local function Requirements(recipeID)
+    if not (TS and TS.GetRecipeRequirements) then return nil end
+    local ok, list = pcall(TS.GetRecipeRequirements, recipeID)
+    if not ok or type(list) ~= "table" then return nil end
+    local names = {}
+    for _, requirement in ipairs(list) do
+        local name = type(requirement) == "table" and requirement.name
+        if type(name) == "string" and name ~= "" then names[#names + 1] = name end
+    end
+    return #names > 0 and names or nil
+end
+
 --- Reads every recipe of the open profession window. Returns the number read.
 function Game.Capture()
     if not ns.db then return 0 end
@@ -137,6 +151,7 @@ function Game.Capture()
             if product or (key == "Enchanting" and reagents and #reagents > 0) then
                 local entry = store.recipes[recipeID] or {}
                 entry.n, entry.p, entry.y, entry.r = info.name, product, yield, reagents
+                entry.q = Requirements(recipeID)
                 if info.maxTrivialLevel and info.maxTrivialLevel > 0 then entry.g = info.maxTrivialLevel end
                 if info.learned then
                     learned[recipeID] = true

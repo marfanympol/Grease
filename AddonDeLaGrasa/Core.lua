@@ -31,6 +31,7 @@ local defaults = {
     profProfit = false, -- plan by materials minus what the crafted items sell for
     profDisenchant = true, -- Enchanting: disenchant bought gear for skill and materials
     profLock = false, -- keep the recipes of the plan shown when it was locked
+    profCooldown = false, -- plan recipes with a cooldown (Mooncloth, transmutes) like any other
     -- profBudget: gold the cost - sale plan may ask for before selling (nil = no limit)
     planValueFavor = true,
     routeAutoUpdate = true,
@@ -44,6 +45,7 @@ local charDefaults = {
     selected = {}, -- [writ itemID] = true
     profLocks = {}, -- [profession key] = { sig = settings it was made with, steps = Prof.LockOf(plan) }
     profLast = {}, -- [profession key] = the plan shown last time, same shape: kept unless clearly beaten
+    profPrefer = {}, -- [profession key] = { { r = LockId, a = from, b = to }, ... } recipes the player picked
 }
 
 local function ApplyDefaults(target, source)

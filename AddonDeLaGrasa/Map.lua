@@ -269,24 +269,46 @@ local function Translate(spot, targetMapID)
     return x, y
 end
 
-local function SetWaypoint(spot)
-    if spot.approx then return end
-    local title = spot.npc or ns.ItemName(spot.writs[1].item, spot.writs[1].itemName)
+--- A waypoint at x, y (0-1) of a map: TomTom's when it is installed, else the game's own map
+-- pin. Returns true when one was set.
+local function PointTo(mapID, x, y, title)
     if TomTom and type(TomTom.AddWaypoint) == "function" then
-        pcall(TomTom.AddWaypoint, TomTom, spot.mapID, spot.x, spot.y,
+        local ok = pcall(TomTom.AddWaypoint, TomTom, mapID, x, y,
             { title = title, persistent = false, minimap = true, world = true, from = "Addon de la grasa" })
-        return
+        return ok
     end
     if C_Map and C_Map.SetUserWaypoint and C_Map.CanSetUserWaypointOnMap and UiMapPoint
         and UiMapPoint.CreateFromCoordinates then
-        local ok, allowed = pcall(C_Map.CanSetUserWaypointOnMap, spot.mapID)
+        local ok, allowed = pcall(C_Map.CanSetUserWaypointOnMap, mapID)
         if ok and allowed then
-            pcall(C_Map.SetUserWaypoint, UiMapPoint.CreateFromCoordinates(spot.mapID, spot.x, spot.y))
+            local set = pcall(C_Map.SetUserWaypoint, UiMapPoint.CreateFromCoordinates(mapID, x, y))
             if C_SuperTrack and C_SuperTrack.SetSuperTrackedUserWaypoint then
                 pcall(C_SuperTrack.SetSuperTrackedUserWaypoint, true)
             end
+            return set
         end
     end
+    return false
+end
+
+local function SetWaypoint(spot)
+    if spot.approx then return end
+    PointTo(spot.mapID, spot.x, spot.y, spot.npc or ns.ItemName(spot.writs[1].item, spot.writs[1].itemName))
+end
+
+--- uiMapID of a zone given by its area ID (AreaTable, as in ProfSources.lua) and English name.
+function Map.MapForArea(areaID, englishName)
+    BuildZoneIndex()
+    local localized = LocalizedAreaName(areaID)
+    return (localized and zoneIndex[localized]) or (englishName and zoneIndex[englishName]) or nil
+end
+
+--- Waypoint to an NPC of the professions data (x, y 0-100). Returns true when one was set.
+function Map.WaypointToNPC(npc)
+    if not npc or not npc.x or npc.x <= 0 then return false end
+    local mapID = Map.MapForArea(npc.zoneID, npc.zone)
+    if not mapID then return false end
+    return PointTo(mapID, npc.x / 100, npc.y / 100, npc.name)
 end
 
 local function PinOnEnter(self)

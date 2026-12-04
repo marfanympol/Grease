@@ -222,6 +222,7 @@ local function EnchantingList(key, game, known, result)
     local function FromGame(recipe, recipeID, entry)
         used[recipeID] = true
         recipe.recipeID, recipe.inGame, recipe.gameName = recipeID, true, entry.n
+        recipe.needs = entry.q
         recipe.known = known[recipeID] and true or nil
         if entry.r and #entry.r > 0 then recipe.reagents, recipe.incomplete = GameReagents(entry.r), nil end
         if entry.p then recipe.product, recipe.enchant = entry.p, nil end
@@ -278,6 +279,7 @@ local function EnchantingList(key, game, known, result)
                         yellow = floor(orange + 0.5 * (entry.g - orange) + 0.5),
                         green = floor(orange + 0.75 * (entry.g - orange) + 0.5),
                         reagents = GameReagents(entry.r), recipeID = recipeID, inGame = true, gameName = entry.n,
+                        needs = entry.q,
                         known = known[recipeID] and true or nil, isNew = true,
                         est = { yellow = "estimate", green = "estimate", learn = (not trainer) and "observed" or nil },
                         source = (trainer or known[recipeID]) and "trainer" or "unknown",
@@ -378,6 +380,7 @@ local function Recipes(key)
             used[match.id] = true
             local entry = match.entry
             recipe.recipeID, recipe.inGame, recipe.gameName = match.id, true, entry.n
+            recipe.needs = entry.q
             recipe.known = known[match.id] and true or nil
             if entry.r and #entry.r > 0 then recipe.reagents = GameReagents(entry.r) end
             recipe.yield = entry.y or recipe.yield
@@ -427,6 +430,7 @@ local function Recipes(key)
                         yellow = floor(orange + ratioY * (entry.g - orange) + 0.5),
                         green = floor(orange + ratioG * (entry.g - orange) + 0.5),
                         reagents = GameReagents(entry.r), recipeID = recipeID, inGame = true, gameName = entry.n,
+                        needs = entry.q,
                         known = known[recipeID] and true or nil, isNew = true,
                         est = { yellow = "estimate", green = "estimate", learn = (not trainer) and "observed" or nil },
                     }
@@ -486,6 +490,99 @@ function Prof.RecipeName(recipe)
         pcall(C_Item.RequestLoadItemDataByID, recipe.product) -- GET_ITEM_INFO_RECEIVED refreshes the window
     end
     return ns.ItemName(recipe.product, fallback)
+end
+
+------------------------------------------------------------------------
+-- Where a recipe comes from and what else it needs (ProfSources.lua)
+------------------------------------------------------------------------
+local sourceByProduct, sourceByName = {}, {}
+
+--- Source entry of a recipe (see ProfSources.lua): by spell ID, else by what it makes, else by
+-- name. nil for trainer recipes with nothing unusual about them.
+function Prof.SourceOf(key, recipe)
+    local list = ns.ProfSources and ns.ProfSources[key]
+    if not list or recipe.disenchant then return nil end
+    local id = recipe.recipeID or recipe.spellID
+    if id then
+        if list[id] then return list[id] end
+        -- a spell the Forever data knows and the sources leave out: a plain trainer recipe
+        if ns.ProfForever and ns.ProfForever[key] and ns.ProfForever[key][id] then return nil end
+    end
+    if not sourceByProduct[key] then
+        local byProduct, byName = {}, {}
+        for spell, entry in pairs(list) do
+            if type(spell) == "string" then
+                byName[spell:sub(6)] = entry
+            elseif entry.pr and (not byProduct[entry.pr] or spell < byProduct[entry.pr].spell) then
+                byProduct[entry.pr] = { spell = spell, entry = entry }
+            end
+        end
+        sourceByProduct[key], sourceByName[key] = byProduct, byName
+    end
+    local match = recipe.product and sourceByProduct[key][recipe.product]
+    if match then return match.entry end
+    return sourceByName[key][string.lower(Prof.RecipeName(recipe))]
+end
+
+--- Hours a recipe has to wait between two crafts, or nil.
+function Prof.Cooldown(key, recipe)
+    -- (kept on the recipe: the planner asks for every recipe on every round)
+    if recipe.cooldownHours == nil then
+        local entry = Prof.SourceOf(key, recipe)
+        recipe.cooldownHours = entry and entry.cd or false
+    end
+    return recipe.cooldownHours or nil
+end
+
+local function PlayerFaction()
+    local faction = UnitFactionGroup and UnitFactionGroup("player")
+    return faction == "Horde" and "H" or "A"
+end
+Prof.PlayerFaction = PlayerFaction
+
+--- An NPC of the sources data: { id, name, zone (English), x, y (0-100, 0 when not known),
+-- faction "A" / "H" / "" }, or nil.
+function Prof.NPC(id)
+    local raw = ns.ProfNPC and ns.ProfNPC[id]
+    if not raw then return nil end
+    return { id = id, name = raw[1], zoneID = raw[2], zone = ns.ProfZone and ns.ProfZone[raw[2]] or "?",
+        x = raw[3], y = raw[4], faction = raw[5] }
+end
+
+--- Vendors of a recipe, the character's faction first and the other faction's left out.
+function Prof.Vendors(key, recipe)
+    local entry = Prof.SourceOf(key, recipe)
+    local list = {}
+    if not entry or not entry.v then return list end
+    local mine = PlayerFaction()
+    for _, id in ipairs(entry.v) do
+        local npc = Prof.NPC(id)
+        if npc and (npc.faction == "" or npc.faction == mine) then list[#list + 1] = npc end
+    end
+    table.sort(list, function(a, b)
+        if (a.faction == mine) ~= (b.faction == mine) then return a.faction == mine end
+        return a.name < b.name
+    end)
+    return list
+end
+
+--- Trainers of a profession that teach up to at least `cap`, the character's faction only.
+function Prof.Trainers(key, cap)
+    local list, mine = {}, PlayerFaction()
+    for _, pair in ipairs(ns.ProfTrainers and ns.ProfTrainers[key] or {}) do
+        if pair[2] >= cap then
+            local npc = Prof.NPC(pair[1])
+            if npc and (npc.faction == "" or npc.faction == mine) then
+                npc.cap = pair[2]
+                list[#list + 1] = npc
+            end
+        end
+    end
+    table.sort(list, function(a, b)
+        if a.cap ~= b.cap then return a.cap < b.cap end
+        return a.name < b.name
+    end)
+    return list
 end
 
 ------------------------------------------------------------------------
@@ -814,15 +911,12 @@ Prof.Chance = Chance
 --   lock = { { r = LockId, a = from, b = to }, ... } or nil (keep these recipes, see Prof.LockOf) }
 -- Result: { steps, shopping, total, crafts, blockedAt, excluded, from, to, toBuy, sale }, or nil
 -- when a lock no longer fits the recipe data.
-local function PlanOnce(key, from, to, options)
-    Prof.WipePrices()
-    from = max(1, min(299, floor(from or 1)))
-    to = max(from + 1, min(300, floor(to or 300)))
-    local result = { key = key, from = from, to = to, steps = {}, shopping = {}, total = 0, crafts = 0, excluded = 0,
-        sale = 0, profit = options.profit or nil, saleWeight = options.saleWeight }
-
-    -- candidate recipes with a price. A craft's cost can drop as the skill rises, because
-    -- intermediate reagents become craftable: it is worked out per skill point (CostAt).
+--- Candidate recipes with a price, for planning from `from` to `to`. A craft's cost can drop as
+-- the skill rises, because intermediate reagents become craftable: it is worked out per skill
+-- point (CostAt). A recipe with a cooldown is a candidate but `blocked` (never chosen) unless
+-- options.cooldown is on or the player picked it for a range (options.prefer).
+-- Returns candidates, CostAt, lockIndex ([LockId] = index, locked plans only).
+local function Candidates(key, from, to, options, result)
     local candidates = {}
     local function Candidate(recipe, learn, learnReal, learnUnknown)
         local sale, credit = 0, 0
@@ -832,9 +926,11 @@ local function PlanOnce(key, from, to, options)
             local share = options.credit and options.credit[out.id]
             if share then credit = credit + (UnitPrice(key, out.id, 1, to - 1) or 0) * out.count * share end
         end
+        local cooldown = Prof.Cooldown(key, recipe)
         local candidate = { recipe = recipe, learn = learn, learnReal = learnReal,
             learnUnknown = learnUnknown, costs = {}, sale = sale,
-            value = max(sale * (options.saleWeight or 1), credit) }
+            value = max(sale * (options.saleWeight or 1), credit),
+            cooldown = cooldown, blocked = cooldown and not options.cooldown or nil }
         candidates[#candidates + 1] = candidate
         return candidate
     end
@@ -875,6 +971,36 @@ local function PlanOnce(key, from, to, options)
         end
         return cost or nil
     end
+    return candidates, CostAt, lockIndex
+end
+
+local function PlanOnce(key, from, to, options)
+    Prof.WipePrices()
+    from = max(1, min(299, floor(from or 1)))
+    to = max(from + 1, min(300, floor(to or 300)))
+    local result = { key = key, from = from, to = to, steps = {}, shopping = {}, total = 0, crafts = 0, excluded = 0,
+        sale = 0, profit = options.profit or nil, saleWeight = options.saleWeight }
+    local candidates, CostAt, lockIndex = Candidates(key, from, to, options, result)
+
+    -- recipes the player picked for a range of points (see Prof.Alternatives): only that recipe
+    -- is used there, wherever it can give skill
+    local forced
+    if options.prefer and not lockIndex then
+        local byId = {}
+        for index, candidate in ipairs(candidates) do
+            local id = LockId(candidate.recipe)
+            if not byId[id] then byId[id] = index end
+        end
+        for _, pick in ipairs(options.prefer) do
+            local index = byId[pick.r]
+            if index then
+                candidates[index].blocked = nil
+                candidates[index].picked = true
+                forced = forced or {}
+                for s = max(from, pick.a), min(to, pick.b) - 1 do forced[s] = index end
+            end
+        end
+    end
 
     local perPoint = {}
     local last
@@ -898,7 +1024,7 @@ local function PlanOnce(key, from, to, options)
         end
         if last < from then return result end
     else
-        last = Prof.Choose(candidates, CostAt, from, to, result)
+        last = Prof.Choose(candidates, CostAt, from, to, result, forced)
         if last < from then return result end
         perPoint = result.perPoint
         result.perPoint = nil
@@ -909,25 +1035,37 @@ end
 
 --- Dynamic programme over skill points: best[r] = cheapest way to reach this point ending on
 -- recipe r. Fills result.perPoint and result.blockedAt; returns the last point covered.
-function Prof.Choose(candidates, CostAt, from, to, result)
+-- forced: [skill point] = candidate index the player picked there (used wherever it gives skill).
+-- Blocked candidates (cooldowns) are used only at a point nothing else can cover.
+function Prof.Choose(candidates, CostAt, from, to, result, forced)
     local count = #candidates
     local best, choice = {}, {}
     local prevBest, prevMinIndex, prevMin = {}, nil, 0
     for s = from, to - 1 do
         local here, picks = {}, {}
         local pointMin, grossMin = huge, huge
-        for r = 1, count do
-            local candidate = candidates[r]
-            local chance = Chance(candidate.recipe, s)
-            local cost = chance and CostAt(candidate, s)
-            if cost then
-                -- what the item is worth comes off its cost: what it sells for (profit mode) or what
-                -- it saves later in the plan (it can go below zero)
-                local pointCost = (cost - candidate.value) / chance
-                if pointCost < pointMin then pointMin = pointCost end
-                if cost / chance < grossMin then grossMin = cost / chance end
-                here[r] = pointCost
+        local only = forced and forced[s]
+        if only and not (Chance(candidates[only].recipe, s) and CostAt(candidates[only], s)) then only = nil end
+        for pass = 1, 2 do
+            for r = 1, count do
+                local candidate = candidates[r]
+                local allowed
+                if only then allowed = r == only
+                elseif pass == 1 then allowed = not candidate.blocked
+                else allowed = candidate.blocked end
+                local chance = allowed and Chance(candidate.recipe, s)
+                local cost = chance and CostAt(candidate, s)
+                if cost then
+                    -- what the item is worth comes off its cost: what it sells for (profit mode) or what
+                    -- it saves later in the plan (it can go below zero)
+                    local pointCost = (cost - candidate.value) / chance
+                    if pointCost < pointMin then pointMin = pointCost end
+                    if cost / chance < grossMin then grossMin = cost / chance end
+                    here[r] = pointCost
+                end
             end
+            if pointMin < huge or only then break end
+            -- nothing else gives skill here: a recipe with a cooldown has to do
         end
         if pointMin == huge then
             result.blockedAt = s
@@ -995,7 +1133,11 @@ function Prof.Build(key, from, to, last, options, result, candidates, CostAt, pe
             name = Prof.RecipeName(candidate.recipe),
             saleEach = options.profit and #Outputs(candidate.recipe) > 0 and candidate.sale or nil,
             sale = options.profit and candidate.sale * crafts or nil,
+            -- a cooldown: one craft, then wait (days the step takes at the least)
+            cooldown = candidate.cooldown, days = candidate.cooldown and (crafts - 1) * candidate.cooldown / 24 or nil,
+            picked = candidate.picked,
         }
+        if step.cooldown then result.cooldownSteps = (result.cooldownSteps or 0) + 1 end
         -- disenchanting: more pieces than the pool holds means buying dearer gear than priced
         if candidate.recipe.disenchant and crafts > (candidate.recipe.pool or 0) then step.poolShort = true end
         if step.learnUnknown then result.unknownRecipes = (result.unknownRecipes or 0) + 1 end
@@ -1200,15 +1342,18 @@ function Prof.Build(key, from, to, last, options, result, candidates, CostAt, pe
     end
     -- recipes bought on the Auction House (world drops): a row each until the character has
     -- learned them; a recipe already in the bags is shown as owned, nothing left to buy
+    -- (recipes sold by a vendor get a row too, to say where; they are bought there, not here)
     for _, step in ipairs(result.steps) do
         local recipe = step.recipe
-        if step.kind == "craft" and step.firstUse and recipe.source == "drop" and recipe.recipeItem
-            and not recipe.known then
+        if step.kind == "craft" and step.firstUse and (recipe.source == "drop" or recipe.source == "vendor")
+            and recipe.recipeItem and not recipe.known then
             local have = options.owned and options.owned(recipe.recipeItem) or 0
             local toBuy = have > 0 and 0 or 1
-            local unit = ns.Price(recipe.recipeItem, ns.db.sourceListing)
+            local vendor = recipe.source == "vendor"
+            local unit = vendor and recipe.vendorCost or ns.Price(recipe.recipeItem, ns.db.sourceListing)
             result.shopping[#result.shopping + 1] = {
-                id = recipe.recipeItem, name = Prof.ItemName(recipe.recipeItem), kind = "recipe", how = "ah",
+                id = recipe.recipeItem, name = Prof.ItemName(recipe.recipeItem), kind = "recipe",
+                how = vendor and "vendor" or "ah", recipe = recipe,
                 quantity = 1, have = have, toBuy = toBuy, unit = unit, cost = unit and unit * toBuy or nil,
                 forStep = step.name, forSkill = step.from,
             }
@@ -1232,6 +1377,60 @@ end
 local function Score(plan)
     return (plan.spend or huge) - (plan.profit and plan.sale * (plan.saleWeight or 1) or 0)
 end
+
+--- Other recipes for the points of a craft step, cheapest first: what each would cost to cover
+-- the step (or as far into it as it can go), its learn cost and what else it needs. Market
+-- prices, options as for Prof.Plan. Returns a list of
+-- { recipe, id (LockId), to, crafts, cost, learn, learnUnknown, perPoint, sale, cooldown, days, full }.
+function Prof.Alternatives(key, step, options, limit)
+    if not step or step.kind ~= "craft" then return {} end
+    Prof.WipePrices()
+    local saved = { lock = options.lock, credit = options.credit, saleWeight = options.saleWeight }
+    options.lock, options.credit = nil, nil
+    local candidates = Candidates(key, step.from, step.to, options, { excluded = 0 })
+    options.lock, options.credit, options.saleWeight = saved.lock, saved.credit, saved.saleWeight
+    local current = LockId(step.recipe)
+    local list = {}
+    for _, candidate in ipairs(candidates) do
+        local recipe = candidate.recipe
+        local id = LockId(recipe)
+        if id ~= current and Chance(recipe, step.from) then
+            local cost, expected, reach = 0, 0, step.from
+            for s = step.from, step.to - 1 do
+                local chance = Chance(recipe, s)
+                local each = chance and CraftCost(key, recipe, s)
+                if not each then break end
+                expected = expected + 1 / chance
+                cost = cost + each / chance
+                reach = s + 1
+            end
+            if reach > step.from then
+                local crafts = ceil(expected - 0.05)
+                local sale = options.profit and candidate.sale * crafts or 0
+                local learn = candidate.learnUnknown and GAP_ONLY or (candidate.learnReal or 0)
+                list[#list + 1] = {
+                    recipe = recipe, id = id, from = step.from, to = reach, crafts = crafts, cost = cost,
+                    learn = candidate.learnReal or 0, learnUnknown = candidate.learnUnknown,
+                    perPoint = (cost + learn - sale) / (reach - step.from), sale = options.profit and sale or nil,
+                    cooldown = candidate.cooldown,
+                    days = candidate.cooldown and (crafts - 1) * candidate.cooldown / 24 or nil,
+                    full = reach >= step.to, name = Prof.RecipeName(recipe),
+                }
+            end
+        end
+    end
+    -- the ones that cover the whole step first, then by gold per point
+    table.sort(list, function(a, b)
+        if a.full ~= b.full then return a.full end
+        if a.perPoint ~= b.perPoint then return a.perPoint < b.perPoint end
+        return a.name < b.name
+    end)
+    for index = (limit or 6) + 1, #list do list[index] = nil end
+    Prof.WipePrices()
+    return list
+end
+
+Prof.LockId = LockId
 
 --- The recipe used at every point of a plan, to keep it with options.lock.
 function Prof.LockOf(plan)

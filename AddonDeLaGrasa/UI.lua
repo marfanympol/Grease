@@ -1558,6 +1558,40 @@ local function HowText(how)
     return L.PROF_HOW_AH
 end
 
+--- A cooldown's length: "4 days", "23 h".
+local function HoursText(hours)
+    if hours >= 24 then return format(L.PROF_CD_DAYS, floor(hours / 24 + 0.5)) end
+    return format(L.PROF_CD_HOURS, hours)
+end
+
+--- Where to get a recipe the character does not know, in a few words: the first vendor of its
+-- faction (with the Merchant's Favor it costs), else what SourceText says.
+local function WhereText(recipe, learnUnknown)
+    local key = profPlan and profPlan.key
+    local entry = key and ns.Prof.SourceOf(key, recipe)
+    local vendor = key and ns.Prof.Vendors(key, recipe)[1]
+    if vendor and entry and entry.f then
+        return ACCENT_HEX .. format(L.PROF_SRC_FAVOR, entry.f) .. ": " .. vendor.name .. "|r"
+    elseif vendor then
+        return ACCENT_HEX .. format(L.PROF_SRC_AT, L.PROF_HOW_VENDOR, vendor.name, vendor.zone) .. "|r"
+    end
+    return (learnUnknown and BAD_HEX or ACCENT_HEX) .. SourceText(recipe) .. "|r"
+end
+
+--- What a craft step needs besides materials, for its second line: a pick of the player's, a
+-- cooldown, where to get the recipe (first use only), tools and workstations the game named.
+local function StepNotes(step)
+    local recipe = step.recipe
+    local notes = {}
+    if step.picked then notes[#notes + 1] = ACCENT_HEX .. L.PROF_PICKED .. "|r" end
+    if step.cooldown then notes[#notes + 1] = BAD_HEX .. format(L.PROF_CD_EVERY, HoursText(step.cooldown)) .. "|r" end
+    if step.firstUse and recipe.source ~= "trainer" and not recipe.known then
+        notes[#notes + 1] = WhereText(recipe, step.learnUnknown)
+    end
+    if recipe.needs then notes[#notes + 1] = DIM_HEX .. format(L.PROF_NEEDS, table.concat(recipe.needs, ", ")) .. "|r" end
+    return table.concat(notes, "   ")
+end
+
 local function ProfStepTooltip(row, step)
     if not GameTooltip then return end
     AnchorTooltip(row, step.kind == "craft" and ItemOf(step) or nil)
@@ -1567,6 +1601,10 @@ local function ProfStepTooltip(row, step)
         if profPlan and (profPlan.key == "Cooking" or profPlan.key == "First Aid") and step.rank.skill >= 125 then
             DimLine(L.PROF_TRAIN_SECONDARY)
         end
+        local trainer = profPlan and ns.Prof.Trainers(profPlan.key, step.rank.cap)[1]
+        if trainer then PairLine(L.PROF_SRC_TRAINER, trainer.name .. "  " .. DIM_HEX .. trainer.zone .. "|r") end
+        GameTooltip:AddLine(" ")
+        GameTooltip:AddLine(L.PROF_CLICK_DETAILS, COLOR.accent[1], COLOR.accent[2], COLOR.accent[3])
         GameTooltip:Show()
         return
     end
@@ -1602,7 +1640,13 @@ local function ProfStepTooltip(row, step)
         GameTooltip:Show()
         return
     end
-    PairLine(L.PROF_TT_SOURCE, SourceText(recipe))
+    PairLine(L.PROF_TT_SOURCE, recipe.known and SourceText(recipe) or WhereText(recipe, step.learnUnknown))
+    if step.cooldown then
+        PairLine(format(L.PROF_CD_EVERY, HoursText(step.cooldown)),
+            BAD_HEX .. format(L.PROF_CD_STEP, step.crafts, floor((step.days or 0) + 0.5)) .. "|r")
+    end
+    if recipe.needs then DimLine(format(L.PROF_NEEDS, table.concat(recipe.needs, ", "))) end
+    if step.picked then DimLine(ACCENT_HEX .. L.PROF_PICKED .. "|r") end
     GameTooltip:AddLine(" ")
     GameTooltip:AddLine(L.PROF_TT_ORIGIN, COLOR.accent[1], COLOR.accent[2], COLOR.accent[3])
     PairLine(L.PROF_TT_O_LEARN, FieldOrigin(recipe, "learn"))
@@ -1637,6 +1681,8 @@ local function ProfStepTooltip(row, step)
     end
     if step.learn and step.learn > 0 then PairLine(L.PROF_TT_LEARN, ns.Money(step.learn)) end
     if step.learnUnknown then DimLine(L.PROF_TT_UNKNOWN) end
+    GameTooltip:AddLine(" ")
+    GameTooltip:AddLine(L.PROF_CLICK_DETAILS, COLOR.accent[1], COLOR.accent[2], COLOR.accent[3])
     GameTooltip:Show()
 end
 
@@ -1671,7 +1717,11 @@ local function ShopTooltip(row, entry)
     if entry.parents then DimLine(format(L.PROF_FOR, ShopParents(entry))) end
     if entry.kind == "recipe" then DimLine(format(L.PROF_RECIPE_ROW, entry.forStep, entry.forSkill)) end
     if entry.crossed then DimLine(L.PROF_TT_CROSSED) end
-    if entry.how == "vendor" then DimLine(L.PROF_TT_VENDOR) end
+    if entry.kind == "recipe" and entry.how == "vendor" and entry.recipe then
+        DimLine(WhereText(entry.recipe))
+    elseif entry.how == "vendor" then
+        DimLine(L.PROF_TT_VENDOR)
+    end
     GameTooltip:Show()
 end
 
@@ -1719,7 +1769,7 @@ local function BuildProfPage()
 
     -- options: a dropdown opened from a button next to the page title
     local options = CreateFrame("Frame", nil, page)
-    options:SetSize(340, 184)
+    options:SetSize(340, 208)
     options:SetFrameStrata("DIALOG")
     local optionsBg = Rounded(options, "BACKGROUND", { 0.075, 0.082, 0.100, 0.99 })
     optionsBg:SetAllPoints()
@@ -1767,6 +1817,19 @@ local function BuildProfPage()
         function() return ns.db.profDisenchant end,
         function(value) ns.db.profDisenchant = value; UI.Refresh() end)
     page.disenchant:SetPoint("TOPLEFT", options, "TOPLEFT", 14, -62)
+    -- recipes that can only be crafted once every day or few days (Mooncloth, transmutes)
+    page.cooldown = CreateCheck(options, L.PROF_OPT_COOLDOWN,
+        function() return ns.db.profCooldown end,
+        function(value) ns.db.profCooldown = value; UI.Refresh() end)
+    page.cooldown:SetPoint("TOPLEFT", options, "TOPLEFT", 14, -86)
+    page.cooldown:HookScript("OnEnter", function(self)
+        if not GameTooltip then return end
+        GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+        GameTooltip:AddLine(L.PROF_OPT_COOLDOWN, 1, 1, 1)
+        GameTooltip:AddLine(L.PROF_OPT_COOLDOWN_TT, COLOR.dim[1], COLOR.dim[2], COLOR.dim[3], true)
+        GameTooltip:Show()
+    end)
+    page.cooldown:HookScript("OnLeave", function() if GameTooltip then GameTooltip:Hide() end end)
 
     local function SwitchTooltip(switch, title, body)
         switch:SetScript("OnEnter", function(self)
@@ -1783,11 +1846,11 @@ local function BuildProfPage()
         function() return ns.db.profProfit and L.PROF_MODE_PROFIT or L.PROF_MODE_COST end,
         function() return ns.db.profProfit end,
         function(value) ns.db.profProfit = value; UI.Refresh() end)
-    page.profit:SetPoint("TOPLEFT", options, "TOPLEFT", 14, -90)
+    page.profit:SetPoint("TOPLEFT", options, "TOPLEFT", 14, -114)
     SwitchTooltip(page.profit, L.PROF_MODE_TITLE, L.PROF_MODE_TT)
     -- cost - sale mode: the most gold the plan may ask for (empty = no limit)
     local budgetLabel = Text(options, "Small")
-    budgetLabel:SetPoint("TOPLEFT", options, "TOPLEFT", 18, -124)
+    budgetLabel:SetPoint("TOPLEFT", options, "TOPLEFT", 18, -148)
     budgetLabel:SetText(L.PROF_BUDGET)
     local budget = CreateFrame("EditBox", nil, options)
     budget:SetSize(70, 22)
@@ -1847,7 +1910,7 @@ local function BuildProfPage()
             end
             UI.Refresh()
         end)
-    page.lock:SetPoint("TOPLEFT", options, "TOPLEFT", 14, -150)
+    page.lock:SetPoint("TOPLEFT", options, "TOPLEFT", 14, -174)
     SwitchTooltip(page.lock, L.PROF_LOCK_TITLE, L.PROF_LOCK_TT)
 
     -- top row: character switch, start, target and view
@@ -1969,11 +2032,10 @@ local function BuildProfPage()
                     return Thresholds(step.recipe) .. "  " .. ConfidenceText(step.recipe) .. "   " .. DIM_HEX
                         .. format(L.PROF_DE_SUB, step.recipe.pool or 0) .. "|r"
                 end
-                local source = ""
-                if step.firstUse and step.recipe.source ~= "trainer" and not step.recipe.known then
-                    source = "   " .. (step.learnUnknown and BAD_HEX or ACCENT_HEX) .. SourceText(step.recipe) .. "|r"
-                end
-                return Thresholds(step.recipe) .. "  " .. ConfidenceText(step.recipe) .. source
+                -- what it needs besides materials takes the place of where the numbers come from
+                local notes = StepNotes(step)
+                if notes ~= "" then return Thresholds(step.recipe) .. "   " .. notes end
+                return Thresholds(step.recipe) .. "  " .. ConfidenceText(step.recipe)
             end },
         { title = L.PROF_COL_CRAFTS, width = 72, justify = "RIGHT", text = function(step)
             return (step.kind == "craft" or step.kind == "tool") and ("x" .. step.crafts) or ""
@@ -1991,6 +2053,263 @@ local function BuildProfPage()
     page.steps = CreateList(page, stepColumns, PROF_LIST_HEIGHT, PROF_WIDTH, 42)
     page.steps:SetPoint("TOPLEFT", PROF_X, -PROF_LIST_Y)
     page.steps.onEnter = ProfStepTooltip
+    page.steps.onClick = function(step) page.ShowDetails(step) end
+
+    -- details of a step, opened by clicking it: what it needs besides materials, the NPCs to
+    -- visit (waypoint, Wowhead link) and other recipes for the same skill points
+    local DETAILS_W = PROF_WIDTH
+    local DETAILS_H = PROF_LIST_Y - 32 + PROF_LIST_HEIGHT
+    local details = CreateFrame("Frame", nil, page)
+    details:SetSize(DETAILS_W, DETAILS_H)
+    details:SetPoint("TOPLEFT", PROF_X, -32)
+    details:SetFrameStrata("DIALOG")
+    details:EnableMouse(true)
+    local detailsBg = Rounded(details, "BACKGROUND", { 0.075, 0.082, 0.100, 0.99 })
+    detailsBg:SetAllPoints()
+    AddBorder(details, { 1, 1, 1, 0.12 })
+    AddShadow(details)
+    details:Hide()
+    page:HookScript("OnHide", function() details:Hide() end)
+    page.details = details
+
+    local detailsClose = CreateIconButton(details, "close", 26, function() details:Hide() end)
+    detailsClose:SetPoint("TOPRIGHT", -8, -8)
+    details.title = Text(details, "Header")
+    details.title:SetPoint("TOPLEFT", 16, -14)
+    details.title:SetWidth(DETAILS_W - 420)
+    -- links to Wowhead's WoW Forever pages: shown in a box to copy (the game cannot open a browser)
+    local copyBox = CreateFrame("EditBox", nil, details)
+    copyBox:SetSize(DETAILS_W - 32 - 170, 24)
+    copyBox:SetPoint("BOTTOMLEFT", 16, 12)
+    copyBox:SetAutoFocus(false)
+    copyBox:SetFontObject("ChatFontNormal")
+    copyBox:SetTextInsets(8, 8, 0, 0)
+    local copyBg = Rounded(copyBox, "BACKGROUND", COLOR.panel, 0, true)
+    copyBg:SetAllPoints()
+    AddBorder(copyBox, { 1, 1, 1, 0.14 }, true)
+    copyBox:SetScript("OnTextChanged", function(self, user)
+        if user then self:SetText(self.value or "") self:HighlightText() end -- read-only
+    end)
+    copyBox:SetScript("OnEditFocusGained", function(self) self:HighlightText() end)
+    copyBox:SetScript("OnEscapePressed", function(self) self:ClearFocus() end)
+    copyBox:SetScript("OnEnterPressed", function(self) self:ClearFocus() end)
+    details.status = Text(details, "Small")
+    details.status:SetPoint("BOTTOMLEFT", copyBox, "TOPLEFT", 2, 6)
+    details.status:SetWidth(DETAILS_W - 40)
+    local function Copy(url, status)
+        copyBox.value = url
+        copyBox:SetText(url)
+        copyBox:SetFocus()
+        copyBox:HighlightText()
+        details.status:SetText(status or (DIM_HEX .. L.PROF_COPY_HINT .. "|r"))
+    end
+    local WOWHEAD = "https://www.wowhead.com/forever/"
+    local function NpcURL(npc)
+        if npc.id and npc.id > 0 then return WOWHEAD .. "npc=" .. npc.id end
+        return WOWHEAD .. "search?q=" .. npc.name:gsub(" ", "+")
+    end
+    -- back to the cheapest plan: forget the recipes picked for this profession
+    details.reset = CreateButton(details, L.PROF_RESET_PICKS, 150, function()
+        if profPlan then ns.char.profPrefer[profPlan.key] = nil end
+        details:Hide()
+        UI.Refresh()
+    end)
+    details.reset:FitToText(28)
+    details.reset:SetPoint("BOTTOMRIGHT", -16, 11)
+    details.linkItem = CreateButton(details, L.PROF_LINK_ITEM, 120, function(self)
+        if self.url then Copy(self.url) end
+    end)
+    details.linkItem:FitToText(28)
+    details.linkItem:SetPoint("RIGHT", detailsClose, "LEFT", -10, 0)
+    details.linkRecipe = CreateButton(details, L.PROF_LINK_RECIPE, 120, function(self)
+        if self.url then Copy(self.url) end
+    end)
+    details.linkRecipe:FitToText(28)
+    details.linkRecipe:SetPoint("RIGHT", details.linkItem, "LEFT", -6, 0)
+
+    details.info = Text(details, "Small")
+    details.info:SetPoint("TOPLEFT", 16, -42)
+    details.info:SetWidth(DETAILS_W - 32)
+    details.info:SetWordWrap(true)
+    details.info:SetJustifyV("TOP")
+    details.info:SetHeight(56)
+
+    local LIST_INNER = DETAILS_W - 32
+    details.placesTitle = Text(details, "Strong")
+    details.placesTitle:SetPoint("TOPLEFT", 16, -104)
+    local placeColumns = {
+        { title = L.PROF_COL_PLACE, width = LIST_INNER - 444,
+            text = function(npc) return npc.name end,
+            sub = function(npc)
+                local faction = npc.faction == "A" and L.PROF_FACTION_A or (npc.faction == "H" and L.PROF_FACTION_H) or nil
+                local text = npc.zone .. (faction and ("  ·  " .. faction) or "")
+                if npc.cap then text = text .. "  ·  " .. L.PROF_TO .. " " .. npc.cap end
+                return DIM_HEX .. text .. "|r"
+            end },
+        { title = L.PROF_COL_WHERE, width = 190, text = function(npc)
+            if npc.x and npc.x > 0 then return format("/way %.1f %.1f", npc.x, npc.y) end
+            return DIM_HEX .. "-|r"
+        end },
+        { title = "", width = 120, button = L.PROF_WAYPOINT, onClick = function(npc)
+            if ns.Map.WaypointToNPC(npc) then
+                details.status:SetText(GOOD_HEX .. format(L.PROF_WAY_SET, npc.name, npc.zone, npc.x, npc.y) .. "|r")
+            else
+                Copy(NpcURL(npc), ACCENT_HEX .. format(L.PROF_WAY_NONE, npc.name) .. "|r  " .. DIM_HEX
+                    .. L.PROF_COPY_HINT .. "|r")
+            end
+        end },
+        { title = "", width = 110, button = L.PROF_WOWHEAD, onClick = function(npc) Copy(NpcURL(npc)) end },
+    }
+    local PLACES_H = 28 + 2 * 36 + 4
+    details.places = CreateList(details, placeColumns, PLACES_H, LIST_INNER, 36)
+    details.places:SetPoint("TOPLEFT", 16, -122)
+
+    details.altTitle = Text(details, "Strong")
+    details.altTitle:SetPoint("TOPLEFT", 16, -122 - PLACES_H - 10)
+    local altColumns = {
+        { title = L.PROF_COL_RECIPE, width = LIST_INNER - 434,
+            text = function(alt)
+                local icon = alt.recipe.product and ns.ItemIcon(alt.recipe.product) or "Interface\\Icons\\Trade_Engraving"
+                return IconText(icon, alt.name)
+            end,
+            sub = function(alt)
+                local notes = {}
+                if alt.cooldown then notes[#notes + 1] = BAD_HEX .. format(L.PROF_CD_EVERY, HoursText(alt.cooldown)) .. "|r" end
+                if not alt.recipe.known and alt.recipe.source ~= "trainer" then notes[#notes + 1] = WhereText(alt.recipe, alt.learnUnknown) end
+                if alt.recipe.needs then notes[#notes + 1] = DIM_HEX .. format(L.PROF_NEEDS, table.concat(alt.recipe.needs, ", ")) .. "|r" end
+                return Thresholds(alt.recipe) .. "   " .. table.concat(notes, "   ")
+            end },
+        { title = L.PROF_COL_REACH, width = 90, justify = "RIGHT", text = function(alt)
+            if alt.full then return tostring(alt.to) end
+            return ACCENT_HEX .. format(L.PROF_ALT_PARTIAL, alt.to) .. "|r"
+        end },
+        { title = L.PROF_COL_CRAFTS, width = 70, justify = "RIGHT", text = function(alt) return "x" .. alt.crafts end },
+        { title = L.PROF_COL_COST, width = 150, justify = "RIGHT",
+            text = function(alt) return ns.Money(alt.cost) end,
+            sub = function(alt)
+                if alt.learnUnknown then return BAD_HEX .. L.PROF_ALT_UNKNOWN .. "|r" end
+                if alt.learn and alt.learn > 0 then return DIM_HEX .. format(L.PROF_ALT_LEARN, ns.Money(alt.learn)) .. "|r" end
+                if alt.days then return BAD_HEX .. format(L.PROF_CD_DAYS, floor(alt.days + 0.5)) .. "|r" end
+                return ""
+            end },
+        { title = "", width = 100, button = L.PROF_USE, onClick = function(alt)
+            if not profPlan then return end
+            local key = profPlan.key
+            -- the pick replaces any earlier pick on these points
+            local kept = {}
+            for _, pick in ipairs(ns.char.profPrefer[key] or {}) do
+                if pick.b <= alt.from or pick.a >= alt.to then kept[#kept + 1] = pick end
+            end
+            kept[#kept + 1] = { r = alt.id, a = alt.from, b = alt.to }
+            ns.char.profPrefer[key] = kept
+            details:Hide()
+            UI.Refresh()
+        end },
+    }
+    local altTop = 122 + PLACES_H + 28
+    details.alts = CreateList(details, altColumns, max(28 + 2 * 40, DETAILS_H - altTop - 60), LIST_INNER, 40)
+    details.alts:SetPoint("TOPLEFT", 16, -altTop)
+    details.alts.onEnter = function(row, alt)
+        if not GameTooltip then return end
+        if not AnchorTooltip(row, alt.recipe.product) then GameTooltip:AddLine(alt.name, 1, 1, 1) end
+        GameTooltip:AddLine(" ")
+        DimLine(format(L.PROF_ALT_TT, alt.from, alt.to))
+        GameTooltip:Show()
+    end
+
+    function page.ShowDetails(step)
+        if not profPlan or not step then return end
+        local key = profPlan.key
+        local Prof = ns.Prof
+        details.step = step
+        copyBox.value = ""
+        copyBox:SetText("")
+        copyBox:ClearFocus()
+        details.status:SetText(DIM_HEX .. L.PROF_COPY_HINT .. "|r")
+        local picks = ns.char.profPrefer[key]
+        if picks and #picks > 0 then details.reset:Show() else details.reset:Hide() end
+        local lines, places = {}, {}
+        details.linkRecipe:Hide()
+        details.linkItem:Hide()
+        if step.kind == "train" then
+            details.title:SetText(format(L.PROF_TRAIN, step.name))
+            lines[#lines + 1] = format(L.PROF_TRAIN_SUB, step.rank.skill, step.rank.level, step.at)
+            if key == "Cooking" or key == "First Aid" then lines[#lines + 1] = DIM_HEX .. L.PROF_TRAIN_SECONDARY .. "|r" end
+            places = Prof.Trainers(key, step.rank.cap)
+            details.placesTitle:SetText(format(L.PROF_DETAILS_TRAIN, step.rank.cap))
+            details.altTitle:SetText("")
+            details.alts:SetData({}, "")
+            details.alts:Hide()
+        elseif step.kind == "tool" then
+            details.title:SetText(format(L.PROF_TOOL, step.name))
+            lines[#lines + 1] = step.recipe and L.PROF_TOOL_CRAFT or L.PROF_TOOL_BUY
+            lines[#lines + 1] = DIM_HEX .. L.PROF_TOOL_TT .. "|r"
+            details.placesTitle:SetText(L.PROF_DETAILS_PLACES)
+            details.altTitle:SetText("")
+            details.alts:SetData({}, "")
+            details.alts:Hide()
+        else
+            local recipe = step.recipe
+            details.title:SetText(format("%d > %d   %s", step.from, step.to, step.name))
+            local entry = Prof.SourceOf(key, recipe)
+            -- the recipe and where it comes from
+            if recipe.known then
+                lines[#lines + 1] = GOOD_HEX .. L.PROF_DETAILS_KNOWN .. "|r"
+            elseif recipe.source == "trainer" then
+                lines[#lines + 1] = SourceText(recipe)
+            else
+                local item = (entry and entry.i) or recipe.recipeItem
+                local name = (entry and entry.r) or (item and Prof.ItemName(item)) or SourceText(recipe)
+                local text = format(L.PROF_DETAILS_RECIPE, name)
+                if entry and entry.f then text = text .. "  ·  " .. format(L.PROF_SRC_FAVOR, entry.f)
+                elseif entry and entry.p then text = text .. "  ·  " .. entry.p end
+                if entry and entry.lim then text = text .. "  ·  " .. L.PROF_SRC_LIMITED end
+                lines[#lines + 1] = ACCENT_HEX .. text .. "|r"
+                if item then
+                    details.linkItem.url = WOWHEAD .. "item=" .. item
+                    details.linkItem:Show()
+                end
+            end
+            for _, line in ipairs(entry and entry.t or {}) do lines[#lines + 1] = line end
+            if step.cooldown then
+                lines[#lines + 1] = BAD_HEX .. format(L.PROF_CD_EVERY, HoursText(step.cooldown)) .. "  ·  "
+                    .. format(L.PROF_CD_STEP, step.crafts, floor((step.days or 0) + 0.5)) .. "|r"
+            end
+            if recipe.needs then lines[#lines + 1] = format(L.PROF_NEEDS, table.concat(recipe.needs, ", ")) end
+            if recipe.enchant then
+                local rod = Prof.RodFor(recipe)
+                if rod then lines[#lines + 1] = format(L.PROF_NEEDS, Prof.ItemName(rod)) end
+            end
+            if step.picked then lines[#lines + 1] = ACCENT_HEX .. L.PROF_PICKED .. "|r" end
+            if #lines == 1 and recipe.source == "trainer" and not step.cooldown then
+                lines[#lines + 1] = DIM_HEX .. L.PROF_DETAILS_NOTHING .. "|r"
+            end
+            local spell = recipe.recipeID or recipe.spellID
+            if spell then
+                details.linkRecipe.url = WOWHEAD .. "spell=" .. spell
+                details.linkRecipe:Show()
+            end
+            if not recipe.known and recipe.source ~= "trainer" then places = Prof.Vendors(key, recipe) end
+            details.placesTitle:SetText(L.PROF_DETAILS_PLACES)
+            details.altTitle:SetText(format(L.PROF_DETAILS_ALTS, step.from, step.to))
+            local options = { vendor = ns.db.profVendor, drop = ns.db.profDrop,
+                owned = ns.db.profCharacter and ns.ItemCount or nil, profit = ns.db.profProfit,
+                disenchant = ns.db.profDisenchant, cooldown = true }
+            details.alts:Show()
+            details.alts:SetData(Prof.Alternatives(key, step, options, 8), L.PROF_DETAILS_NO_ALTS)
+        end
+        if not details.linkItem:IsShown() then
+            details.linkRecipe:ClearAllPoints()
+            details.linkRecipe:SetPoint("RIGHT", detailsClose, "LEFT", -10, 0)
+        else
+            details.linkRecipe:ClearAllPoints()
+            details.linkRecipe:SetPoint("RIGHT", details.linkItem, "LEFT", -6, 0)
+        end
+        details.info:SetText(table.concat(lines, "\n"))
+        details.places:SetData(places, L.PROF_DETAILS_NO_PLACES)
+        page.options:Hide()
+        details:Show()
+    end
 
     -- shopping list
     local shopColumns = {
@@ -2018,7 +2337,8 @@ local function BuildProfPage()
                 if entry.kind == "recipe" then
                     -- a recipe to buy and learn; it leaves the list once learned
                     local text = ACCENT_HEX .. format(L.PROF_RECIPE_ROW, entry.forStep, entry.forSkill) .. "|r"
-                    if entry.toBuy == 0 then text = text .. "  ·  " .. GOOD_HEX .. L.PROF_RECIPE_OWNED .. "|r" end
+                    if entry.toBuy == 0 then text = text .. "  ·  " .. GOOD_HEX .. L.PROF_RECIPE_OWNED .. "|r"
+                    elseif entry.how == "vendor" and entry.recipe then text = text .. "  ·  " .. WhereText(entry.recipe) end
                     return indent .. text
                 end
                 local text = HowText(entry.how)
@@ -2048,7 +2368,9 @@ local function BuildProfPage()
             text = function(entry) return ns.Money(entry.cost) end },
         { title = "", width = 74, button = L.BUY,
             shown = function(entry)
-                return entry.kind ~= "craft" and not entry.crossed and not (entry.kind == "recipe" and entry.toBuy == 0)
+                -- (a vendor's recipe is bought from that vendor, not on the Auction House)
+                return entry.kind ~= "craft" and not entry.crossed
+                    and not (entry.kind == "recipe" and (entry.toBuy == 0 or entry.how == "vendor"))
             end,
             onClick = function(entry)
             ns.Buy.OpenItems(entry.name, { { itemID = entry.id, qty = max(1, entry.toBuy), name = entry.name,
@@ -2093,6 +2415,7 @@ local function RefreshProf()
     page.vendor:Sync()
     page.drop:Sync()
     page.disenchant:Sync()
+    page.cooldown:Sync()
     page.disenchant:SetAlpha(key == "Enchanting" and 1 or 0.4)
     page.profit:Sync()
     page.budget:Sync()
@@ -2149,13 +2472,20 @@ local function RefreshProf()
         local _, maxRank = Prof.GetSkill(Prof.BY_KEY[key])
         local options = { vendor = ns.db.profVendor, drop = ns.db.profDrop,
             owned = character and ns.ItemCount or nil, maxRank = character and maxRank or nil,
-            profit = ns.db.profProfit, disenchant = ns.db.profDisenchant,
+            profit = ns.db.profProfit, disenchant = ns.db.profDisenchant, cooldown = ns.db.profCooldown,
             budget = ns.db.profProfit and ns.db.profBudget and ns.db.profBudget * 10000 or nil }
+        -- recipes the player picked for some points (details panel, "Use")
+        local picks = ns.char.profPrefer[key]
+        if picks and #picks == 0 then picks, ns.char.profPrefer[key] = nil, nil end
+        options.prefer = picks
+        local pickSig = {}
+        for _, pick in ipairs(picks or {}) do pickSig[#pickSig + 1] = pick.r .. "@" .. pick.a .. "-" .. pick.b end
         -- a lock holds while the settings it was made with stay the same; the start only
         -- counts without the character switch (with it, the start is the skill reached so far)
         local sig = table.concat({ to, ns.db.profProfit and 1 or 0, ns.db.profVendor and 1 or 0,
             ns.db.profDrop and 1 or 0, character and "char" or from, ns.db.profDisenchant and 1 or 0,
-            ns.db.profProfit and ns.db.profBudget or 0 }, ":")
+            ns.db.profProfit and ns.db.profBudget or 0, ns.db.profCooldown and 1 or 0,
+            table.concat(pickSig, ",") }, ":")
         page.lockSig = sig
         profPlan = nil
         local locked = false
@@ -2226,6 +2556,10 @@ local function RefreshProf()
             if key == "Enchanting" and ns.db.profDisenchant and #Prof.DisenchantRecipes() == 0 then
                 text = text .. "   " .. DIM_HEX .. L.PROF_DE_NOSCAN .. "|r"
             end
+            if profPlan.cooldownSteps then
+                text = text .. "   " .. BAD_HEX .. format(L.PROF_SUMMARY_COOLDOWN, profPlan.cooldownSteps) .. "|r"
+            end
+            if picks then text = ACCENT_HEX .. L.PROF_PICKS_TAG .. "|r  " .. text end
             if profPlan.locked then
                 text = ACCENT_HEX .. L.PROF_LOCKED_TAG .. "|r  " .. text
             elseif profPlan.kept then
