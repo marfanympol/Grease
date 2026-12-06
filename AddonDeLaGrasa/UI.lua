@@ -1509,10 +1509,19 @@ local PROF_X = PAD + PROF_SIDE + 12
 local PROF_WIDTH = LIST_WIDTH - PROF_SIDE - 12
 local PROF_LIST_Y = 68
 local AIM_H = 34 -- the "aim for skill" bar above the steps and shopping lists
-local PROF_LIST_HEIGHT = HEIGHT - PAGE_TOP - PROF_LIST_Y - FOOTER_HEIGHT - 12 - 22
+local PROF_LIST_HEIGHT = HEIGHT - PAGE_TOP - PROF_LIST_Y - FOOTER_HEIGHT - 12 - 38 -- two note lines
 local profView = "steps"
 local profFrom = {} -- [profession key] = start typed by the player
 local profTo = {}
+local profSetAside -- function(itemID): what the professions above this one take of it (Prof.OwnedFor)
+
+--- What a shopping row has, split: in the bags, and bought and still in the mailbox. A row only
+-- has what the professions above it leave (Prof.OwnedFor), the bags first.
+local function HaveSplit(entry)
+    local pending = ns.Inventory.Pending(entry.id)
+    local bags = min(entry.have, max(0, ns.ItemCount(entry.id) - pending))
+    return bags, entry.have - bags
+end
 local profPlan
 
 local COLOR_HEX = { orange = "|cffff8040", yellow = "|cffffff00", green = "|cff40c040", grey = "|cff909090" }
@@ -1710,14 +1719,19 @@ local function ShopTooltip(row, entry)
     end
     PairLine(L.PROF_COL_NEED, tostring(entry.quantity))
     if ns.db.profCharacter then
-        local pending = ns.Inventory.Pending(entry.id)
-        PairLine(L.PROF_COL_HAVE, format(L.PROF_HAVE_BAGS, entry.have - pending))
-        if pending > 0 then
-            GameTooltip:AddLine(format(L.PROF_HAVE_MAIL, pending), COLOR.accent[1], COLOR.accent[2], COLOR.accent[3], true)
+        local bags, inMail = HaveSplit(entry)
+        PairLine(L.PROF_COL_HAVE, format(L.PROF_HAVE_BAGS, bags))
+        if inMail > 0 then
+            GameTooltip:AddLine(format(L.PROF_HAVE_MAIL, inMail), COLOR.accent[1], COLOR.accent[2], COLOR.accent[3], true)
         end
         local _, _, bank, mail = ns.Inventory.Count(entry.id)
-        mail = max(0, mail - pending)
+        mail = max(0, mail - ns.Inventory.Pending(entry.id))
         if bank + mail > 0 then DimLine(format(L.PROF_HAVE_ELSEWHERE, bank, mail)) end
+        -- what other professions' lists keep for themselves
+        for _, taken in ipairs(profSetAside and profSetAside(entry.id) or {}) do
+            local info = ns.Prof.BY_KEY[taken.key]
+            DimLine(format(L.PROF_HAVE_SET_ASIDE, taken.n, info and L[info.label] or taken.key))
+        end
     end
     PairLine(L.PROF_COL_BUY, tostring(entry.toBuy))
     PairLine(L.PROF_COL_UNIT, ns.Money(entry.unit) .. "  " .. DIM_HEX .. HowText(entry.how) .. "|r")
@@ -2300,7 +2314,7 @@ local function BuildProfPage()
             details.placesTitle:SetText(L.PROF_DETAILS_PLACES)
             details.altTitle:SetText(format(L.PROF_DETAILS_ALTS, step.from, step.to))
             local options = { vendor = ns.db.profVendor, drop = ns.db.profDrop,
-                owned = ns.db.profCharacter and ns.ItemCount or nil, profit = ns.db.profProfit,
+                owned = ns.db.profCharacter and Prof.OwnedFor(key) or nil, profit = ns.db.profProfit,
                 disenchant = ns.db.profDisenchant, cooldown = true }
             details.alts:Show()
             details.alts:SetData(Prof.Alternatives(key, step, options, 8), L.PROF_DETAILS_NO_ALTS)
@@ -2363,9 +2377,9 @@ local function BuildProfPage()
             text = function(entry)
                 if entry.have <= 0 then return DIM_HEX .. "0|r" end
                 -- bought and still in the mailbox: shown apart, as a reminder to pick it up
-                local mail = entry.kind ~= "craft" and ns.db.profCharacter and ns.Inventory.Pending(entry.id) or 0
+                local bags, mail = entry.have, 0
+                if entry.kind ~= "craft" and ns.db.profCharacter then bags, mail = HaveSplit(entry) end
                 if mail > 0 then
-                    local bags = entry.have - mail
                     return (bags > 0 and (GOOD_HEX .. bags .. "|r ") or "") .. ACCENT_HEX .. "+" .. mail .. "|r"
                 end
                 return GOOD_HEX .. entry.have .. "|r"
@@ -2506,7 +2520,11 @@ local function BuildProfPage()
     page.note = Text(page, "Small")
     page.note:SetPoint("TOPLEFT", PROF_X + 2, -(PROF_LIST_Y + PROF_LIST_HEIGHT + 7))
     page.note:SetWidth(PROF_WIDTH)
-    page.note:SetText(L.PROF_NOTE)
+    -- second line, under it: where the "Have" numbers come from
+    page.note2 = Text(page, "Small")
+    page.note2:SetPoint("TOPLEFT", page.note, "BOTTOMLEFT", 0, -4)
+    page.note2:SetWidth(PROF_WIDTH)
+    page.note2:SetText(L.PROF_NOTE)
 end
 
 local function RefreshProf()
@@ -2603,8 +2621,11 @@ local function RefreshProf()
         page.shop:SetData({}, text)
     else
         local _, maxRank = Prof.GetSkill(Prof.BY_KEY[key])
+        -- with the character switch: bags and mail, minus what the professions above this one keep
+        local owned
+        if character then owned, profSetAside = Prof.OwnedFor(key) else profSetAside = nil end
         local options = { vendor = ns.db.profVendor, drop = ns.db.profDrop,
-            owned = character and ns.ItemCount or nil, maxRank = character and maxRank or nil,
+            owned = owned, maxRank = character and maxRank or nil,
             profit = ns.db.profProfit, disenchant = ns.db.profDisenchant, cooldown = ns.db.profCooldown,
             budget = ns.db.profProfit and ns.db.profBudget and ns.db.profBudget * 10000 or nil }
         -- recipes the player picked for some points (details panel, "Use")
@@ -2660,7 +2681,10 @@ local function RefreshProf()
                     if entry.kind == "craft" then
                         owned = owned + (entry.unit or 0) * entry.used -- already crafted
                     elseif not entry.crossed then
-                        owned = owned + (entry.unit or 0) * min(entry.have, entry.quantity)
+                        -- plus anything else in the mailbox (as last seen), besides what was bought
+                        local _, _, _, inMail = ns.Inventory.Count(entry.id)
+                        local otherMail = max(0, inMail - ns.Inventory.Pending(entry.id))
+                        owned = owned + (entry.unit or 0) * min(entry.have + otherMail, entry.quantity)
                     end
                 end
                 text = format(L.PROF_SUMMARY_CHAR, from, reached, profPlan.crafts, ns.Money(profPlan.spend))
@@ -2669,6 +2693,18 @@ local function RefreshProf()
                 end
                 if capped and nextRank then
                     text = text .. "   " .. ACCENT_HEX .. format(L.PROF_NEED_LEVEL, nextRank.level, L[nextRank.label]) .. "|r"
+                end
+                -- nothing left to buy: say so up front, and remember the list for the notice
+                local nothingToBuy, anyRow = true, false
+                for _, entry in ipairs(profPlan.shopping) do
+                    if entry.kind ~= "craft" and not entry.crossed then
+                        anyRow = true
+                        if (entry.toBuy or 0) > 0 then nothingToBuy = false break end
+                    end
+                end
+                Prof.NoteNeeds(key, to, profPlan.shopping, nothingToBuy)
+                if nothingToBuy and anyRow then
+                    text = GOOD_HEX .. L.PROF_ALL_BOUGHT_TAG .. "|r  " .. text
                 end
             else
                 text = format(L.PROF_SUMMARY, from, reached, profPlan.crafts, ns.Money(profPlan.total))
@@ -2712,16 +2748,16 @@ local function RefreshProf()
             page.aimInfo:SetText(format(L.PROF_AIM_INFO, profPlan.blockedAt or to, profPlan.crafts, ns.Money(profPlan.spend)))
         end
     end
-    -- the line under the list says where "Have" comes from
+    -- the second line under the list says where "Have" comes from, and what waits in the mail
     if character then
         local waiting = ns.Inventory.PendingList()
         if #waiting > 0 then
-            page.note:SetText(ACCENT_HEX .. ns.Inventory.PendingText(waiting) .. "|r   " .. L.PROF_INVENTORY_NOTE)
+            page.note2:SetText(L.PROF_INVENTORY_NOTE .. "   " .. ACCENT_HEX .. ns.Inventory.PendingText(waiting) .. "|r")
         else
-            page.note:SetText(L.PROF_INVENTORY_NOTE)
+            page.note2:SetText(L.PROF_INVENTORY_NOTE)
         end
     else
-        page.note:SetText(L.PROF_NOTE)
+        page.note2:SetText(L.PROF_NOTE)
     end
     -- what the game has said about this profession
     local game = ns.ProfGame.Get(ns.db.profKey)
@@ -2732,7 +2768,7 @@ local function RefreshProf()
     else
         gameLine = format(L.PROF_GAME_NEVER, L[ns.Prof.BY_KEY[ns.db.profKey].label])
     end
-    page.note:SetText(page.note:GetText() .. "   " .. ACCENT_HEX .. gameLine .. "|r")
+    page.note:SetText(ACCENT_HEX .. gameLine .. "|r")
 
     if profView == "steps" then
         page.steps:Show()

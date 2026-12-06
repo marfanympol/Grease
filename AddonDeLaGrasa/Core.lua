@@ -46,6 +46,7 @@ local charDefaults = {
     profLocks = {}, -- [profession key] = { sig = settings it was made with, steps = Prof.LockOf(plan) }
     profLast = {}, -- [profession key] = the plan shown last time, same shape: kept unless clearly beaten
     profPrefer = {}, -- [profession key] = { { r = LockId, a = from, b = to }, ... } recipes the player picked
+    profNeeds = {}, -- [profession key] = { to, items = { [itemID] = count }, done }: the last shopping list
 }
 
 local function ApplyDefaults(target, source)
@@ -456,6 +457,8 @@ local refreshQueued = false
 
 --- Coalesces bursts of events into a single UI refresh.
 function ns.QueueRefresh()
+    -- bags or purchases changed: has a shopping list just been completed?
+    if ns.Prof and ns.Prof.QueueBoughtCheck then ns.Prof.QueueBoughtCheck() end
     if refreshQueued then return end
     if not (ns.UI and ns.UI.IsShown and ns.UI.IsShown()) then return end
     refreshQueued = true

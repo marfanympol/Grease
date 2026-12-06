@@ -1631,3 +1631,114 @@ function Prof.Plan(key, from, to, options)
     Prof.WipePrices()
     return best
 end
+
+------------------------------------------------------------------------
+-- "Everything bought": a quiet notice when a shopping list is complete
+------------------------------------------------------------------------
+local function Announce(key, to)
+    local L = ns.L
+    local info = Prof.BY_KEY[key]
+    local text = string.format(L.PROF_ALL_BOUGHT, info and L[info.label] or key, to)
+    if ns.Print then ns.Print(text) end
+    -- the fading green line in the middle of the screen, like the game's own notices
+    if UIErrorsFrame and UIErrorsFrame.AddMessage then UIErrorsFrame:AddMessage(text, 0.45, 1, 0.45) end
+end
+
+--- Remembers the shopping list shown for a profession (character mode), so the notice can come
+-- even with the window closed. Announces when a list that had something to buy is now complete.
+-- rows: the plan's shopping rows; nothingToBuy: every row's To buy is 0.
+function Prof.NoteNeeds(key, to, rows, nothingToBuy)
+    local store = ns.char and ns.char.profNeeds
+    if not store then return end
+    local items = {}
+    for _, row in ipairs(rows) do
+        if row.kind ~= "craft" and not row.crossed and row.id and row.quantity > 0 then
+            items[row.id] = (items[row.id] or 0) + row.quantity
+        end
+    end
+    local previous = store[key]
+    if nothingToBuy and next(items) and previous and previous.to == to and not previous.done then
+        Announce(key, to)
+    end
+    store[key] = { to = to, items = items, done = nothingToBuy and next(items) ~= nil, t = time() }
+end
+
+------------------------------------------------------------------------
+-- Materials shared between professions
+------------------------------------------------------------------------
+-- Every remembered shopping list (character mode) sets its materials aside, in the order of
+-- Prof.LIST: a profession only sees what the professions above it leave. A list stops counting
+-- when its profession reaches the target, or when it has not been opened for SHARE_DAYS days.
+local SHARE_DAYS = 14
+
+--- The remembered lists still in use: { { key, to, items, saved }, ... } in Prof.LIST order.
+function Prof.ActiveLists()
+    local store = ns.char and ns.char.profNeeds
+    local list = {}
+    if not store then return list end
+    local now = time()
+    for _, prof in ipairs(Prof.LIST) do
+        local saved = store[prof.key]
+        if saved and type(saved.items) == "table" and next(saved.items) then
+            local rank = Prof.GetSkill(prof)
+            if (rank and rank >= (saved.to or 0)) or not saved.t or now - saved.t > SHARE_DAYS * 86400 then
+                store[prof.key] = nil -- reached or forgotten: its materials are free again
+            elseif rank then
+                list[#list + 1] = { key = prof.key, to = saved.to, items = saved.items, saved = saved }
+            end
+        end
+    end
+    return list
+end
+
+--- What a profession can count as owned: bags plus purchases in the mail, minus what the
+-- lists above it take. Returns owned(itemID), and setAside(itemID) = { { key, n }, ... }.
+function Prof.OwnedFor(key, lists)
+    local before = {}
+    for _, entry in ipairs(lists or Prof.ActiveLists()) do
+        if entry.key == key then break end
+        before[#before + 1] = entry
+    end
+    local function Share(itemID)
+        local available, taken = ns.ItemCount(itemID), {}
+        for _, entry in ipairs(before) do
+            local need = entry.items[itemID]
+            if need and available > 0 then
+                local take = min(available, need)
+                available = available - take
+                taken[#taken + 1] = { key = entry.key, n = take }
+            end
+        end
+        return available, taken
+    end
+    return function(itemID) return (Share(itemID)) end,
+        function(itemID) return select(2, Share(itemID)) end
+end
+
+--- Checks every remembered list against what it can count (see Prof.OwnedFor).
+function Prof.CheckBought()
+    local lists = Prof.ActiveLists()
+    for _, entry in ipairs(lists) do
+        if not entry.saved.done then
+            local owned = Prof.OwnedFor(entry.key, lists)
+            local complete = true
+            for itemID, count in pairs(entry.items) do
+                if owned(itemID) < count then complete = false break end
+            end
+            if complete then
+                entry.saved.done = true
+                Announce(entry.key, entry.to)
+            end
+        end
+    end
+end
+
+local checkQueued = false
+function Prof.QueueBoughtCheck()
+    if checkQueued or not C_Timer then return end
+    checkQueued = true
+    C_Timer.After(0.5, function()
+        checkQueued = false
+        Prof.CheckBought()
+    end)
+end
