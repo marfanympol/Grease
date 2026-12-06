@@ -292,6 +292,15 @@ local function EnchantingList(key, game, known, result)
             end
         end
     end
+    -- Forever's data puts the first recipes (Runed Copper Rod, Minor Wizard Oil) at skill 5, but
+    -- learning the profession gives skill 1 and those are what take it from there
+    local lowest = huge
+    for _, recipe in ipairs(list) do lowest = min(lowest, recipe.orange) end
+    if lowest > 1 and lowest < huge then
+        for _, recipe in ipairs(list) do
+            if recipe.orange == lowest then recipe.orange = 1 end
+        end
+    end
     return list, byProduct
 end
 
