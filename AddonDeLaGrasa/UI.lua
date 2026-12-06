@@ -1710,8 +1710,14 @@ local function ShopTooltip(row, entry)
     end
     PairLine(L.PROF_COL_NEED, tostring(entry.quantity))
     if ns.db.profCharacter then
-        local _, bags, bank, mail = ns.Inventory.Count(entry.id)
-        PairLine(L.PROF_COL_HAVE, format(L.PROF_HAVE_SPLIT, bags, bank, mail))
+        local pending = ns.Inventory.Pending(entry.id)
+        PairLine(L.PROF_COL_HAVE, format(L.PROF_HAVE_BAGS, entry.have - pending))
+        if pending > 0 then
+            GameTooltip:AddLine(format(L.PROF_HAVE_MAIL, pending), COLOR.accent[1], COLOR.accent[2], COLOR.accent[3], true)
+        end
+        local _, _, bank, mail = ns.Inventory.Count(entry.id)
+        mail = max(0, mail - pending)
+        if bank + mail > 0 then DimLine(format(L.PROF_HAVE_ELSEWHERE, bank, mail)) end
     end
     PairLine(L.PROF_COL_BUY, tostring(entry.toBuy))
     PairLine(L.PROF_COL_UNIT, ns.Money(entry.unit) .. "  " .. DIM_HEX .. HowText(entry.how) .. "|r")
@@ -2356,6 +2362,12 @@ local function BuildProfPage()
         { title = L.PROF_COL_HAVE, width = 70, justify = "RIGHT", sortKey = "have", descendingFirst = true,
             text = function(entry)
                 if entry.have <= 0 then return DIM_HEX .. "0|r" end
+                -- bought and still in the mailbox: shown apart, as a reminder to pick it up
+                local mail = entry.kind ~= "craft" and ns.db.profCharacter and ns.Inventory.Pending(entry.id) or 0
+                if mail > 0 then
+                    local bags = entry.have - mail
+                    return (bags > 0 and (GOOD_HEX .. bags .. "|r ") or "") .. ACCENT_HEX .. "+" .. mail .. "|r"
+                end
                 return GOOD_HEX .. entry.have .. "|r"
             end },
         { title = L.PROF_COL_BUY, width = 76, justify = "RIGHT", sortKey = "toBuy", descendingFirst = true,
@@ -2702,16 +2714,12 @@ local function RefreshProf()
     end
     -- the line under the list says where "Have" comes from
     if character then
-        local bankTime, mailTime = ns.Inventory.Seen()
-        local function Ago(stamp, never)
-            if not stamp then return never end
-            local minutes = floor((time() - stamp) / 60)
-            if minutes < 1 then return L.AGO_NOW end
-            if minutes < 60 then return format(L.AGO_MIN, minutes) end
-            if minutes < 2880 then return format(L.AGO_HOURS, floor(minutes / 60)) end
-            return format(L.AGO_DAYS, floor(minutes / 1440))
+        local waiting = ns.Inventory.PendingList()
+        if #waiting > 0 then
+            page.note:SetText(ACCENT_HEX .. ns.Inventory.PendingText(waiting) .. "|r   " .. L.PROF_INVENTORY_NOTE)
+        else
+            page.note:SetText(L.PROF_INVENTORY_NOTE)
         end
-        page.note:SetText(format(L.PROF_INVENTORY_NOTE, Ago(bankTime, L.PROF_BANK_NEVER), Ago(mailTime, L.PROF_MAIL_NEVER)))
     else
         page.note:SetText(L.PROF_NOTE)
     end

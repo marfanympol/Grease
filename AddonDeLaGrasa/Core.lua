@@ -102,13 +102,14 @@ function ns.ItemIcon(itemID)
     return icon or QUESTION_MARK_ICON
 end
 
---- How many the character owns: bags, bank and mailbox (see Inventory.lua).
+--- How many the character has: what is in the bags, plus what was bought at the Auction House
+-- and waits in the mailbox (so it is not bought twice). The bank and other mail do not count.
 function ns.ItemCount(itemID)
-    if ns.Inventory then return ns.Inventory.Total(itemID) end
-    if not GetItemCountFn then return 0 end
-    local ok, count = pcall(GetItemCountFn, itemID, true)
-    if ok and type(count) == "number" then return count end
-    return 0
+    local pending = ns.Inventory and ns.Inventory.Pending(itemID) or 0
+    if not GetItemCountFn then return pending end
+    local ok, count = pcall(GetItemCountFn, itemID)
+    if ok and type(count) == "number" then return count + pending end
+    return pending
 end
 
 --- Asks the client to cache every item we display so names appear localised.

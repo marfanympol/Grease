@@ -34,10 +34,10 @@ El interruptor **Mi personaje** (activado por defecto) recalcula el plan con tu 
 
 - empieza en tu habilidad actual;
 - se para en el rango que tu nivel te deja entrenar (Oficial nivel 10, Experto 20, Artesano 35);
-- usa primero lo que ya tienes en bolsas, banco y correo, y prefiere recetas cuyos materiales ya tienes;
+- usa primero lo que ya llevas en las bolsas y lo que compraste en la casa de subastas que aún espera en el correo (el banco y el resto del correo no cuentan), y prefiere recetas cuyos materiales ya tienes;
 - las recetas que tengas en las bolsas cuentan como gratis.
 
-El juego solo deja leer el banco y el correo con ellos abiertos, así que el addon recuerda lo que vio la última vez que los abriste (debajo de la lista pone cuándo fue). Desactívalo para planificar desde cualquier nivel a precio de mercado.
+Lo comprado en la casa de subastas (con el botón Comprar del addon o con la ventana normal del juego) se apunta hasta que lo recoges del correo: en la columna Tienes sale aparte con un + en naranja, debajo de la lista hay un recordatorio "Correo por recoger", y al cerrar la casa de subastas se avisa en el chat. Al sacar las cosas del buzón, el addon lo vuelve a contar solo. Lo que haya en el banco o en otro correo sale en el tooltip de cada material, pero no se descuenta: hay que llevarlo encima. Desactívalo para planificar desde cualquier nivel a precio de mercado.
 
 Cubre Alquimia, Herrería, Encantamiento, Ingeniería, Peletería, Sastrería, Cocina y Primeros auxilios. En Encantamiento el plan añade la vara rúnica que pide cada encantamiento antes del primero que la necesita, salvo que ya la tengas. Los colores de subida al desencantar no están publicados: cada franja de equipo empieza en naranja y pasa a amarillo, verde y gris 19, 39 y 59 puntos por encima de la habilidad que pedía en Classic (una estimación a partir de la guía de Wowhead para Forever).
 
