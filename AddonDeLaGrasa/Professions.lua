@@ -575,6 +575,47 @@ function Prof.Vendors(key, recipe)
     return list
 end
 
+--- The best (or only) way to get a recipe the character does not know yet.
+-- owned(itemID): what the character has (nil = not checked).
+-- Returns { how, cost (copper), name, zone, favor, text }, how being one of
+-- "known", "bags", "trainer", "vendor", "ah", "favor", "quest", "drop", "object", "world", "unknown".
+-- Gold first: the trainer, else the cheaper of a vendor and the Auction House, then a Merchant's
+-- Favor vendor, then what has to be done for it (quest, drop, object).
+function Prof.LearnWay(key, recipe, owned)
+    if recipe.known then return { how = "known" } end
+    if recipe.source == "trainer" then
+        local trainer = Prof.Trainers(key, math.min(300, (recipe.orange or 0) + 1))[1]
+        return { how = "trainer", cost = recipe.trainerCost, name = trainer and trainer.name,
+            zone = trainer and trainer.zone }
+    end
+    local entry = Prof.SourceOf(key, recipe)
+    local item = recipe.recipeItem or (entry and entry.i)
+    if item and owned and owned(item) > 0 then return { how = "bags" } end
+    local ah = item and ns.Price(item, ns.db.sourceListing)
+    local vendor = Prof.Vendors(key, recipe)[1]
+    local favor = entry and entry.f
+    if vendor and not favor then
+        -- a vendor whose price is not known is still taken over the Auction House
+        if not ah or not recipe.vendorCost or recipe.vendorCost <= ah then
+            return { how = "vendor", cost = recipe.vendorCost, name = vendor.name, zone = vendor.zone,
+                text = not recipe.vendorCost and entry and entry.p or nil }
+        end
+    end
+    if ah then return { how = "ah", cost = ah } end
+    if vendor and favor then return { how = "favor", favor = favor, name = vendor.name, zone = vendor.zone } end
+    local kinds = entry and entry.k or recipe.source or ""
+    for _, line in ipairs(entry and entry.t or {}) do
+        local label, rest = line:match("^(%a+): (.+)$")
+        if label == "Quest" then return { how = "quest", text = rest } end
+        if label == "Drop" then return { how = "drop", text = (rest:match("^([^;]+)") or rest) } end
+        if label == "Object" then return { how = "object", text = (rest:match("^([^;]+)") or rest) } end
+        if kinds:find("world") then return { how = "world", text = line } end
+        if kinds:find("drop") then return { how = "drop", text = line } end
+    end
+    if kinds:find("drop") or kinds:find("world") then return { how = "drop" } end
+    return { how = "unknown" }
+end
+
 --- Trainers of a profession that teach up to at least `cap`, the character's faction only.
 function Prof.Trainers(key, cap)
     local list, mine = {}, PlayerFaction()
@@ -1236,6 +1277,8 @@ local function Shopping(key, steps, to, options)
                 have = options.owned and options.owned(itemID) or 0, toBuy = 0,
                 unit = UnitPrice(key, itemID, 1, to - 1),
                 fromDisenchant = not via or nil, -- no recipe makes it: the disenchanting steps do
+                -- the reminder: craft `crafts` times with `via` (what from, see the shopping list)
+                via = via, crafts = via and rest > 0 and ceil(rest / (via.yield or 1) - 0.001) or 0,
                 firstReagent = via and via.reagents[1] and via.reagents[1].id,
                 parents = #entry.parents > 0 and entry.parents or nil,
             }

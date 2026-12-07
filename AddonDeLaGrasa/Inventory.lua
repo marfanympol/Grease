@@ -98,6 +98,7 @@ local function AddPending(itemID, count)
     entry.n, entry.t = entry.n + count, time()
     store.pending[itemID] = entry
     if ns.QueueRefresh then ns.QueueRefresh() end
+    if ns.Buy and ns.Buy.Refresh then ns.Buy.Refresh() end -- the buy window counts it at once
 end
 
 --- When the bank and the mailbox were last seen (time() values, or nil).

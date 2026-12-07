@@ -507,6 +507,23 @@ local function BuildDialog()
     dialog.note:SetJustifyV("TOP")
     dialog.note:SetText(L.BUY_NOTE)
     dialog.money = W.Text(dialog, "Body")
+
+    -- long lists (a whole shopping list) are shown MAX_LINES at a time
+    local function Turn(delta)
+        if not target then return end
+        local pages = math.max(1, math.ceil(#target.lines / MAX_LINES))
+        target.page = math.max(1, math.min(pages, (target.page or 1) + delta))
+        Buy.Refresh()
+    end
+    dialog.nextPage = W.CreateButton(dialog, ">", 28, function() Turn(1) end)
+    dialog.nextPage:SetHeight(24)
+    dialog.pageText = W.Text(dialog, "Small")
+    dialog.pageText:SetPoint("RIGHT", dialog.nextPage, "LEFT", -8, 0)
+    dialog.prevPage = W.CreateButton(dialog, "<", 28, function() Turn(-1) end)
+    dialog.prevPage:SetHeight(24)
+    dialog.prevPage:SetPoint("RIGHT", dialog.pageText, "LEFT", -8, 0)
+    dialog:EnableMouseWheel(true)
+    dialog:SetScript("OnMouseWheel", function(_, delta) Turn(-delta) end)
 end
 
 local function LineInfo(line)
@@ -533,6 +550,9 @@ local function LineInfo(line)
     if line.message then
         return (TONE[line.tone] or "") .. line.message .. "|r"
     end
+    if line.need and line.buyQty <= 0 then
+        return TONE.good .. format(L.BUY_COVERED, line.owned) .. "|r"
+    end
     local parts = {}
     parts[#parts + 1] = format(L.BUY_ESTIMATE, ns.Money(line.estimate and line.estimate * line.buyQty or nil))
     if line.owned > 0 then parts[#parts + 1] = TONE.good .. format(L.BUY_OWNED, line.owned) .. "|r" end
@@ -552,6 +572,8 @@ local function LineButton(row, line)
         else
             label, enabled = L.BUY_BUYING, false
         end
+    elseif line.need and line.buyQty <= 0 then
+        enabled = false -- nothing left to buy for this line
     end
     button.label:SetText(label)
     button:SetEnabled(enabled)
@@ -569,15 +591,23 @@ function Buy.Refresh()
     else
         dialog.banner:SetText(TONE.bad .. L.BUY_NEED_AH .. "|r")
     end
+    local pages = math.max(1, math.ceil(#target.lines / MAX_LINES))
+    target.page = math.max(1, math.min(pages, target.page or 1))
+    local first = (target.page - 1) * MAX_LINES
     local count = 0
     for index, row in ipairs(dialog.lines) do
-        local line = target.lines[index]
+        local line = target.lines[first + index]
         row.line = line
         if line then
             count = count + 1
-            line.owned = ns.ItemCount(line.itemID)
+            line.owned = line.ownedFn and line.ownedFn(line.itemID) or ns.ItemCount(line.itemID)
             if not (active and active.line == line) then
-                line.buyQty = (line.owned < line.qty) and (line.qty - line.owned) or line.qty
+                if line.need then
+                    -- qty is everything the list needs: buy only what is still missing
+                    line.buyQty = math.max(0, line.qty - line.owned)
+                else
+                    line.buyQty = (line.owned < line.qty) and (line.qty - line.owned) or line.qty
+                end
             end
             local quantity = (active and active.line == line and active.qty) or line.buyQty
             row.name:SetText(ns.Widgets.IconText(ns.ItemIcon(line.itemID),
@@ -595,6 +625,15 @@ function Buy.Refresh()
     dialog.money:ClearAllPoints()
     dialog.money:SetPoint("TOPLEFT", ns.Widgets.PAD, -(bottom + 44))
     dialog.money:SetText(format(L.BUY_MONEY, ns.Money(PlayerMoney())))
+    local paged = pages > 1
+    dialog.nextPage:ClearAllPoints()
+    dialog.nextPage:SetPoint("TOPRIGHT", -ns.Widgets.PAD, -(bottom + 40))
+    dialog.pageText:SetText(format(L.BUY_PAGE, target.page, pages, #target.lines))
+    for _, widget in ipairs({ dialog.prevPage, dialog.nextPage, dialog.pageText }) do widget:SetShown(paged) end
+    dialog.prevPage:SetEnabled(target.page > 1)
+    dialog.prevPage:SetAlpha(target.page > 1 and 1 or 0.45)
+    dialog.nextPage:SetEnabled(target.page < pages)
+    dialog.nextPage:SetAlpha(target.page < pages and 1 or 0.45)
     dialog:SetHeight(bottom + 70)
 end
 
@@ -638,11 +677,15 @@ function Buy.OpenCrate(row)
     Open({ title = row.name, lines = lines })
 end
 
---- items: { { itemID, qty, name, estimate (copper per unit) }, ... }
+--- items: { { itemID, qty, name, estimate (copper per unit), need, ownedFn }, ... }
+--- With `need`, qty is the whole amount needed and only what `ownedFn(itemID)` (or the
+--- bags plus purchases in the mail) does not cover is bought. Long lists are paged.
 function Buy.OpenItems(title, items)
     local lines = {}
     for _, item in ipairs(items) do
-        if #lines < MAX_LINES then lines[#lines + 1] = NewLine(item.itemID, item.qty, item.name, item.estimate) end
+        local line = NewLine(item.itemID, item.qty, item.name, item.estimate)
+        line.need, line.ownedFn = item.need, item.ownedFn
+        lines[#lines + 1] = line
     end
     Open({ title = title, lines = lines })
 end

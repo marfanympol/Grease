@@ -1524,6 +1524,33 @@ local function HaveSplit(entry)
 end
 local profPlan
 
+--- What the buy window counts as owned for the shown profession: with the character
+--- switch, what the professions above it leave (nil = bags plus purchases in the mail).
+local function ShopOwnedFn()
+    if not (ns.db.profCharacter and profPlan) then return nil end
+    return (ns.Prof.OwnedFor(profPlan.key))
+end
+
+--- A shopping row as a buy-window line: the whole amount the list needs, minus what is owned.
+local function ShopBuyItem(entry, ownedFn)
+    return { itemID = entry.id, qty = max(1, entry.quantity or entry.toBuy or 1), name = entry.name,
+        estimate = entry.unit, need = true, ownedFn = ownedFn }
+end
+
+--- Rows of the shopping list that can be bought on the Auction House and still miss something.
+local function ShopBuyable()
+    local list = {}
+    for _, entry in ipairs(profPlan and profPlan.shopping or {}) do
+        if entry.kind ~= "craft" and not entry.crossed and (entry.toBuy or 0) > 0
+            and not (entry.kind == "recipe" and entry.how == "vendor") then
+            list[#list + 1] = entry
+        end
+    end
+    -- the dearest first: the ones that matter most for the gold
+    table.sort(list, function(a, b) return (a.cost or 0) > (b.cost or 0) end)
+    return list
+end
+
 local COLOR_HEX = { orange = "|cffff8040", yellow = "|cffffff00", green = "|cff40c040", grey = "|cff909090" }
 
 local ConfidenceText
@@ -1578,14 +1605,35 @@ end
 -- faction (with the Merchant's Favor it costs), else what SourceText says.
 local function WhereText(recipe, learnUnknown)
     local key = profPlan and profPlan.key
-    local entry = key and ns.Prof.SourceOf(key, recipe)
-    local vendor = key and ns.Prof.Vendors(key, recipe)[1]
-    if vendor and entry and entry.f then
-        return ACCENT_HEX .. format(L.PROF_SRC_FAVOR, entry.f) .. ": " .. vendor.name .. "|r"
-    elseif vendor then
-        return ACCENT_HEX .. format(L.PROF_SRC_AT, L.PROF_HOW_VENDOR, vendor.name, vendor.zone) .. "|r"
+    if not key then return (learnUnknown and BAD_HEX or ACCENT_HEX) .. SourceText(recipe) .. "|r" end
+    local way = ns.Prof.LearnWay(key, recipe, ns.db.profCharacter and ns.ItemCount or nil)
+    local how, text = way.how, nil
+    local place = way.name and (way.zone and format("%s (%s)", way.name, way.zone) or way.name)
+    local cost = way.cost and way.cost > 0 and ns.Money(way.cost) or way.text
+    if how == "known" then
+        return GOOD_HEX .. L.PROF_SRC_KNOWN .. "|r"
+    elseif how == "bags" then
+        return GOOD_HEX .. format(L.PROF_WAY, L.PROF_WAY_BAGS) .. "|r"
+    elseif how == "trainer" then
+        text = L.PROF_WAY_TRAINER .. (place and (" " .. place) or "") .. (cost and (", " .. cost) or "")
+    elseif how == "vendor" then
+        text = L.PROF_WAY_VENDOR .. (place and (" " .. place) or "") .. (cost and (", " .. cost) or "")
+    elseif how == "ah" then
+        text = format(L.PROF_WAY_AH, ns.Money(way.cost))
+    elseif how == "favor" then
+        text = format(L.PROF_WAY_FAVOR, place or "?", way.favor)
+    elseif how == "quest" then
+        text = format(L.PROF_WAY_QUEST, way.text)
+    elseif how == "drop" then
+        text = way.text and format(L.PROF_WAY_DROP, way.text) or L.PROF_WAY_DROP_ANY
+    elseif how == "object" then
+        text = format(L.PROF_WAY_OBJECT, way.text)
+    elseif how == "world" then
+        text = format(L.PROF_WAY_WORLD, way.text)
+    else
+        return BAD_HEX .. format(L.PROF_WAY, L.PROF_SRC_UNKNOWN) .. "|r"
     end
-    return (learnUnknown and BAD_HEX or ACCENT_HEX) .. SourceText(recipe) .. "|r"
+    return ACCENT_HEX .. format(L.PROF_WAY, text) .. "|r"
 end
 
 --- What a craft step needs besides materials, for its second line: a pick of the player's, a
@@ -1595,7 +1643,8 @@ local function StepNotes(step)
     local notes = {}
     if step.picked then notes[#notes + 1] = ACCENT_HEX .. L.PROF_PICKED .. "|r" end
     if step.cooldown then notes[#notes + 1] = BAD_HEX .. format(L.PROF_CD_EVERY, HoursText(step.cooldown)) .. "|r" end
-    if step.firstUse and recipe.source ~= "trainer" and not recipe.known then
+    -- a recipe needed for the first time: the best (or only) way to get it
+    if step.firstUse and not recipe.known and not recipe.disenchant then
         notes[#notes + 1] = WhereText(recipe, step.learnUnknown)
     end
     if recipe.needs then notes[#notes + 1] = DIM_HEX .. format(L.PROF_NEEDS, table.concat(recipe.needs, ", ")) .. "|r" end
@@ -1703,10 +1752,23 @@ local function ShopParents(entry)
     return table.concat(names, ", ")
 end
 
+--- "24 Linen Cloth + 1 Coarse Thread": everything a crafted row's crafts use.
+local function CraftReagents(entry)
+    local parts = {}
+    for _, reagent in ipairs(entry.via and entry.via.reagents or {}) do
+        parts[#parts + 1] = (reagent.count * entry.crafts) .. " " .. ns.Prof.ItemName(reagent.id)
+    end
+    return table.concat(parts, " + ")
+end
+
 local function ShopTooltip(row, entry)
     if not GameTooltip then return end
     if not AnchorTooltip(row, ItemOf(entry)) then GameTooltip:AddLine(entry.name, 1, 1, 1) end
     if entry.kind == "craft" then
+        if (entry.crafts or 0) > 0 then
+            GameTooltip:AddLine(format(L.PROF_CRAFT_INTO, CraftReagents(entry), entry.quantity, entry.name, entry.crafts),
+                COLOR.accent[1], COLOR.accent[2], COLOR.accent[3], true)
+        end
         PairLine(L.PROF_TT_CRAFT_TOTAL, tostring(entry.total))
         PairLine(L.PROF_TT_CRAFT_USED, tostring(entry.used))
         if entry.fromSteps > 0 then PairLine(L.PROF_TT_CRAFT_STEPS, tostring(entry.fromSteps)) end
@@ -2277,8 +2339,9 @@ local function BuildProfPage()
             if recipe.known then
                 lines[#lines + 1] = GOOD_HEX .. L.PROF_DETAILS_KNOWN .. "|r"
             elseif recipe.source == "trainer" then
-                lines[#lines + 1] = SourceText(recipe)
+                lines[#lines + 1] = WhereText(recipe, step.learnUnknown)
             else
+                lines[#lines + 1] = WhereText(recipe, step.learnUnknown)
                 local item = (entry and entry.i) or recipe.recipeItem
                 local name = (entry and entry.r) or (item and Prof.ItemName(item)) or SourceText(recipe)
                 local text = format(L.PROF_DETAILS_RECIPE, name)
@@ -2349,6 +2412,10 @@ local function BuildProfPage()
                     if entry.used > 0 then text = text .. ", " .. format(L.PROF_CRAFT_ROW_USED, entry.used) end
                     return indent .. text
                 end
+                if entry.kind == "craft" and (entry.crafts or 0) > 0 then
+                    -- the reminder: what to turn into this before the steps that use it
+                    return indent .. ACCENT_HEX .. format(L.PROF_CRAFT_FROM, entry.quantity, CraftReagents(entry)) .. "|r"
+                end
                 if entry.kind == "craft" then
                     local text = format(L.PROF_CRAFT_ROW, entry.total)
                     if entry.used > 0 then text = text .. ", " .. format(L.PROF_CRAFT_ROW_USED, entry.used) end
@@ -2400,8 +2467,7 @@ local function BuildProfPage()
                     and not (entry.kind == "recipe" and (entry.toBuy == 0 or entry.how == "vendor"))
             end,
             onClick = function(entry)
-            ns.Buy.OpenItems(entry.name, { { itemID = entry.id, qty = max(1, entry.toBuy), name = entry.name,
-                estimate = entry.unit } })
+            ns.Buy.OpenItems(entry.name, { ShopBuyItem(entry, ShopOwnedFn()) })
         end },
     }
     -- toolbar shared by both views: the skill the plan aims for (slider, typed number, -/+)
@@ -2506,6 +2572,26 @@ local function BuildProfPage()
     page.aimBar = bar
     page.aimHighText = Text(aim, "Small")
     page.aimHighText:SetPoint("LEFT", bar, "RIGHT", 8, 0)
+
+    -- shopping view: every missing material in one buy window (each purchase still takes two clicks)
+    page.buyAll = CreateButton(aim, L.PROF_BUY_ALL, 110, function()
+        local rows = ShopBuyable()
+        if #rows == 0 or not profPlan then return end
+        local ownedFn = ShopOwnedFn()
+        local items = {}
+        for _, entry in ipairs(rows) do items[#items + 1] = ShopBuyItem(entry, ownedFn) end
+        ns.Buy.OpenItems(format(L.PROF_BUY_ALL_TITLE, L[ns.Prof.BY_KEY[profPlan.key].label], page.aimValue or 300), items)
+    end)
+    page.buyAll:SetHeight(22)
+    page.buyAll:SetPoint("RIGHT", -6, 0)
+    page.buyAll:HookScript("OnEnter", function(self)
+        if not GameTooltip then return end
+        GameTooltip:SetOwner(self, "ANCHOR_TOP")
+        GameTooltip:AddLine(L.PROF_BUY_ALL, 1, 1, 1)
+        GameTooltip:AddLine(L.PROF_BUY_ALL_TT, COLOR.dim[1], COLOR.dim[2], COLOR.dim[3], true)
+        GameTooltip:Show()
+    end)
+    page.buyAll:HookScript("OnLeave", function() if GameTooltip then GameTooltip:Hide() end end)
 
     page.aimInfo = Text(aim, "Small", "RIGHT")
     page.aimInfo:SetPoint("RIGHT", -12, 0)
@@ -2776,6 +2862,19 @@ local function RefreshProf()
     else
         page.steps:Hide()
         page.shop:Show()
+    end
+    -- "Buy all" sits at the right of the toolbar on the shopping view only
+    local shopping = profView ~= "steps"
+    page.buyAll:SetShown(shopping)
+    local canBuy = shopping and #ShopBuyable() > 0
+    page.buyAll:SetEnabled(canBuy)
+    page.buyAll:SetAlpha(canBuy and 1 or 0.45)
+    page.aimInfo:ClearAllPoints()
+    page.aimInfo:SetPoint("LEFT", page.aimHighText, "RIGHT", 12, 0)
+    if shopping then
+        page.aimInfo:SetPoint("RIGHT", page.buyAll, "LEFT", -10, 0)
+    else
+        page.aimInfo:SetPoint("RIGHT", -12, 0)
     end
 end
 
