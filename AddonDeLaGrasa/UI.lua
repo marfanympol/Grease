@@ -1524,6 +1524,27 @@ local function HaveSplit(entry)
 end
 local profPlan
 
+--- Tools the player chose to do without for a profession (their recipes are left out), or nil.
+local function AvoidSet(key)
+    local set = ns.char.profAvoid and ns.char.profAvoid[key]
+    return set and next(set) and set or nil
+end
+
+--- The avoided tools as text for the plan signature, and their names for the summary (or nil).
+local function AvoidSig(key)
+    local ids = {}
+    for item in pairs(AvoidSet(key) or {}) do ids[#ids + 1] = item end
+    table.sort(ids)
+    return table.concat(ids, ",")
+end
+local function AvoidNames(key)
+    local names = {}
+    for item in pairs(AvoidSet(key) or {}) do names[#names + 1] = ns.Prof.ItemName(item) end
+    if #names == 0 then return nil end
+    table.sort(names)
+    return table.concat(names, ", ")
+end
+
 --- What the buy window counts as owned for the shown profession: with the character
 --- switch, what the professions above it leave (nil = bags plus purchases in the mail).
 local function ShopOwnedFn()
@@ -1642,7 +1663,8 @@ local function StepNotes(step)
     local recipe = step.recipe
     local notes = {}
     if step.picked then notes[#notes + 1] = ACCENT_HEX .. L.PROF_PICKED .. "|r" end
-    if step.cooldown then notes[#notes + 1] = BAD_HEX .. format(L.PROF_CD_EVERY, HoursText(step.cooldown)) .. "|r" end
+    if step.cooldown then notes[#notes + 1] = BAD_HEX .. format(L.PROF_CD_EVERY, HoursText(step.cooldown))
+        .. (step.noOther and (" (" .. L.PROF_CD_NO_OTHER .. ")") or "") .. "|r" end
     -- a recipe needed for the first time: the best (or only) way to get it
     if step.firstUse and not recipe.known and not recipe.disenchant then
         notes[#notes + 1] = WhereText(recipe, step.learnUnknown)
@@ -1653,15 +1675,33 @@ end
 
 --- What a tool step is for: made, bought because the skill cannot make it yet, or bought.
 --- With `withWhere`, a recipe still to learn adds where to get it.
+--- A tool step the player cannot simply do: made only at a higher skill, or a workstation with
+--- nothing saying it can be bought.
+local function ToolAlert(step)
+    -- (a price on the Auction House or at a vendor means it can be bought: no alert)
+    return step.kind == "tool" and not step.recipe and step.noPrice and (step.tooLow or step.station) and true or false
+end
+
 local function ToolText(step, withWhere)
     local text
     if step.recipe then
-        text = format(L.PROF_TOOL_CRAFT, step.forStep or "?")
+        text = format(step.station and L.PROF_TOOL_STATION or L.PROF_TOOL_CRAFT, step.forStep or "?")
         if withWhere and not step.recipe.known then text = text .. "   " .. WhereText(step.recipe) end
-    elseif step.tooLow then
-        text = format(L.PROF_TOOL_BUY, step.forStep or "?")
     else
-        text = format(L.PROF_TOOL_BOUGHT, step.forStep or "?")
+        -- bought: where, and why not made
+        text = format(step.station and L.PROF_TOOL_STATION or L.PROF_TOOL_CRAFT, step.forStep or "?")
+        local parts = {}
+        if step.buyHow then parts[#parts + 1] = format(L.PROF_TOOL_BUY_AT, HowText(step.buyHow)) end
+        if step.tooLow then
+            parts[#parts + 1] = L.PROF_TOOL_LOW
+        elseif step.craftable and step.buyHow then
+            parts[#parts + 1] = L.PROF_TOOL_CHEAPER
+        end
+        if #parts > 0 then text = text .. "  ·  " .. table.concat(parts, ", ") end
+    end
+    -- it cannot be made yet, or nothing says it can be bought: say so, and how to plan without it
+    if ToolAlert(step) then
+        text = BAD_HEX .. text .. "  ·  " .. format(L.PROF_TOOL_ALERT, step.name) .. "|r"
     end
     return text
 end
@@ -1718,6 +1758,7 @@ local function ProfStepTooltip(row, step)
     if step.cooldown then
         PairLine(format(L.PROF_CD_EVERY, HoursText(step.cooldown)),
             BAD_HEX .. format(L.PROF_CD_STEP, step.crafts, HoursText((step.days or 0) * 24)) .. "|r")
+        if step.noOther then DimLine(BAD_HEX .. L.PROF_CD_NO_OTHER .. "|r") end
     end
     if recipe.needs then DimLine(format(L.PROF_NEEDS, table.concat(recipe.needs, ", "))) end
     if step.picked then DimLine(ACCENT_HEX .. L.PROF_PICKED .. "|r") end
@@ -2209,11 +2250,24 @@ local function BuildProfPage()
     -- back to the cheapest plan: forget the recipes picked for this profession
     details.reset = CreateButton(details, L.PROF_RESET_PICKS, 150, function()
         if profPlan then ns.char.profPrefer[profPlan.key] = nil end
+        if profPlan and ns.char.profAvoid then ns.char.profAvoid[profPlan.key] = nil end
         details:Hide()
         UI.Refresh()
     end)
     details.reset:FitToText(28)
     details.reset:SetPoint("BOTTOMRIGHT", -16, 11)
+    -- a tool that cannot be had yet: plan with recipes that do not need it
+    details.avoid = CreateButton(details, L.PROF_TOOL_AVOID, 170, function(self)
+        if not (profPlan and self.item) then return end
+        ns.char.profAvoid = ns.char.profAvoid or {}
+        ns.char.profAvoid[profPlan.key] = ns.char.profAvoid[profPlan.key] or {}
+        ns.char.profAvoid[profPlan.key][self.item] = true
+        details:Hide()
+        UI.Refresh()
+    end)
+    details.avoid:FitToText(28)
+    details.avoid:SetPrimary(true)
+    details.avoid:Hide()
     details.linkItem = CreateButton(details, L.PROF_LINK_ITEM, 120, function(self)
         if self.url then Copy(self.url) end
     end)
@@ -2239,12 +2293,23 @@ local function BuildProfPage()
         { title = L.PROF_COL_PLACE, width = LIST_INNER - 444,
             text = function(npc) return npc.name end,
             sub = function(npc)
+                if npc.station then
+                    -- a workstation: craft next to one, or make one from its blueprint
+                    local text = npc.placed and L.PROF_STATION_PLACED or L.PROF_STATION
+                    if npc.blueprint then
+                        local info = ns.Prof.BY_KEY[npc.blueprintProf]
+                        text = text .. "  ·  " .. format(npc.placed and L.PROF_STATION_MAKE_PLACED or L.PROF_STATION_MAKE, ns.Prof.ItemName(npc.blueprint),
+                            info and L[info.label] or npc.blueprintProf)
+                    end
+                    return DIM_HEX .. text .. "|r"
+                end
                 local faction = npc.faction == "A" and L.PROF_FACTION_A or (npc.faction == "H" and L.PROF_FACTION_H) or nil
                 local text = npc.zone .. (faction and ("  ·  " .. faction) or "")
                 if npc.cap then text = text .. "  ·  " .. L.PROF_TO .. " " .. npc.cap end
                 return DIM_HEX .. text .. "|r"
             end },
         { title = L.PROF_COL_WHERE, width = 190, text = function(npc)
+            if npc.station then return DIM_HEX .. (npc.placed and L.PROF_STATION_WHERE_PLACED or L.PROF_STATION_WHERE) .. "|r" end
             if npc.x and npc.x > 0 then return format("/way %.1f %.1f", npc.x, npc.y) end
             return DIM_HEX .. "-|r"
         end },
@@ -2325,7 +2390,8 @@ local function BuildProfPage()
         copyBox:ClearFocus()
         details.status:SetText(DIM_HEX .. L.PROF_COPY_HINT .. "|r")
         local picks = ns.char.profPrefer[key]
-        if picks and #picks > 0 then details.reset:Show() else details.reset:Hide() end
+        if (picks and #picks > 0) or AvoidSet(key) then details.reset:Show() else details.reset:Hide() end
+        details.avoid:Hide()
         local lines, places = {}, {}
         details.linkRecipe:Hide()
         details.linkItem:Hide()
@@ -2341,6 +2407,17 @@ local function BuildProfPage()
         elseif step.kind == "tool" then
             details.title:SetText(format(step.recipe and L.PROF_TOOL or L.PROF_TOOL_GET, step.name))
             lines[#lines + 1] = ToolText(step)
+            if ToolAlert(step) then
+                lines[#lines + 1] = BAD_HEX .. format(L.PROF_TOOL_ALERT_LONG, step.name, step.forStep or "?") .. "|r"
+                details.avoid.item = step.item
+                details.avoid:ClearAllPoints()
+                if details.reset:IsShown() then
+                    details.avoid:SetPoint("RIGHT", details.reset, "LEFT", -8, 0)
+                else
+                    details.avoid:SetPoint("BOTTOMRIGHT", -16, 11)
+                end
+                details.avoid:Show()
+            end
             if step.recipe and not step.recipe.known then lines[#lines + 1] = WhereText(step.recipe) end
             if step.rod then lines[#lines + 1] = DIM_HEX .. L.PROF_TOOL_TT .. "|r" end
             details.placesTitle:SetText(L.PROF_DETAILS_PLACES)
@@ -2389,12 +2466,18 @@ local function BuildProfPage()
                 details.linkRecipe.url = WOWHEAD .. "spell=" .. spell
                 details.linkRecipe:Show()
             end
-            if not recipe.known and recipe.source ~= "trainer" then places = Prof.Vendors(key, recipe) end
+            -- where to go: the workstation it is made at, then who teaches or sells the recipe
+            places = Prof.StationsFor(recipe)
+            if not recipe.known then
+                local who = recipe.source == "trainer"
+                    and Prof.Trainers(key, min(300, (recipe.orange or 0) + 1)) or Prof.Vendors(key, recipe)
+                for _, npc in ipairs(who) do places[#places + 1] = npc end
+            end
             details.placesTitle:SetText(L.PROF_DETAILS_PLACES)
             details.altTitle:SetText(format(L.PROF_DETAILS_ALTS, step.from, step.to))
             local options = { vendor = ns.db.profVendor, drop = ns.db.profDrop,
                 owned = ns.db.profCharacter and Prof.OwnedFor(key) or nil, profit = ns.db.profProfit,
-                disenchant = ns.db.profDisenchant, cooldown = true }
+                disenchant = ns.db.profDisenchant, cooldown = true, avoidTools = AvoidSet(key) }
             details.alts:Show()
             details.alts:SetData(Prof.Alternatives(key, step, options, 8), L.PROF_DETAILS_NO_ALTS)
         end
@@ -2727,6 +2810,7 @@ local function RefreshProf()
         local owned
         if character then owned, profSetAside = Prof.OwnedFor(key) else profSetAside = nil end
         local options = { vendor = ns.db.profVendor, drop = ns.db.profDrop,
+            avoidTools = AvoidSet(key),
             owned = owned, maxRank = character and maxRank or nil,
             profit = ns.db.profProfit, disenchant = ns.db.profDisenchant, cooldown = ns.db.profCooldown,
             budget = ns.db.profProfit and ns.db.profBudget and ns.db.profBudget * 10000 or nil }
@@ -2741,7 +2825,7 @@ local function RefreshProf()
         local sig = table.concat({ to, ns.db.profProfit and 1 or 0, ns.db.profVendor and 1 or 0,
             ns.db.profDrop and 1 or 0, character and "char" or from, ns.db.profDisenchant and 1 or 0,
             ns.db.profProfit and ns.db.profBudget or 0, ns.db.profCooldown and 1 or 0,
-            table.concat(pickSig, ",") }, ":")
+            table.concat(pickSig, ","), AvoidSig(key) }, ":")
         page.lockSig = sig
         profPlan = nil
         local locked = false
@@ -2831,6 +2915,11 @@ local function RefreshProf()
                 text = text .. "   " .. BAD_HEX .. format(L.PROF_SUMMARY_COOLDOWN, profPlan.cooldownSteps) .. "|r"
             end
             if picks then text = ACCENT_HEX .. L.PROF_PICKS_TAG .. "|r  " .. text end
+            local alerts = 0
+            for _, step in ipairs(profPlan.steps) do if ToolAlert(step) then alerts = alerts + 1 end end
+            if alerts > 0 then text = text .. "   " .. BAD_HEX .. format(L.PROF_TOOL_ALERT_SUMMARY, alerts) .. "|r" end
+            local avoiding = AvoidNames(key)
+            if avoiding then text = ACCENT_HEX .. format(L.PROF_AVOID_TAG, avoiding) .. "|r  " .. text end
             if profPlan.locked then
                 text = ACCENT_HEX .. L.PROF_LOCKED_TAG .. "|r  " .. text
             elseif profPlan.kept then

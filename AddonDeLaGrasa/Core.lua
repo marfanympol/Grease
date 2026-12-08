@@ -47,6 +47,7 @@ local charDefaults = {
     profLast = {}, -- [profession key] = the plan shown last time, same shape: kept unless clearly beaten
     profPrefer = {}, -- [profession key] = { { r = LockId, a = from, b = to }, ... } recipes the player picked
     profNeeds = {}, -- [profession key] = { to, items = { [itemID] = count }, done }: the last shopping list
+    profAvoid = {}, -- [profession key] = { [tool itemID] = true }: leave out the recipes that need it
 }
 
 local function ApplyDefaults(target, source)

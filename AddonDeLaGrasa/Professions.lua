@@ -197,7 +197,8 @@ local function KnownTools(recipe)
     if recipe.needs then
         local list = {}
         for _, name in ipairs(recipe.needs) do
-            local item = Prof.TOOL_ITEMS[name]
+            local station = Prof.STATIONS[name]
+            local item = Prof.TOOL_ITEMS[name] or (station and station.placed and station.item)
             if item then list[#list + 1] = item end
         end
         return list
@@ -256,6 +257,43 @@ local function IsTransmute(key, recipe)
     if recipe.product and TRANSMUTED[recipe.product] then return true end
     local entry = Prof.SourceOf(key, recipe)
     return entry and entry.r and entry.r:find("Transmute") and true or false
+end
+
+-- Workstations the profession window names: places to craft at. Forever has a "Blueprint"
+-- recipe that makes some of them (item, profession). `placed`: it exists only where a player
+-- placed one from its blueprint, so the plan makes it like a tool (an Anvil is in every town).
+Prof.STATIONS = {
+    ["Fermenter"] = { item = 279970, prof = "Alchemy", placed = true },
+    ["Alchemy Lab"] = { item = 279990, prof = "Alchemy", placed = true },
+    ["Anvil"] = { item = 279988, prof = "Blacksmithing" },
+    ["Master Forge"] = { item = 279955, prof = "Blacksmithing", placed = true },
+    ["Tanning Rack"] = { item = 279941, prof = "Leatherworking", placed = true },
+    ["Sewing Machine"] = { item = 279945, prof = "Leatherworking", placed = true },
+    ["Spinning Wheel"] = { item = 279943, prof = "Tailoring", placed = true },
+    ["Loom"] = { item = 279959, prof = "Tailoring", placed = true },
+    ["Iron Oven"] = { item = 279982, prof = "Cooking", placed = true },
+}
+
+--- True when `item` is a workstation the player places from its blueprint.
+function Prof.IsPlacedStation(item)
+    for _, station in pairs(Prof.STATIONS) do
+        if station.placed and station.item == item then return true end
+    end
+    return false
+end
+
+--- The workstations a recipe needs, as "Where to go" rows: { name, station = true, zone (text),
+--- blueprint item and profession when one can be made }.
+function Prof.StationsFor(recipe)
+    local list = {}
+    for _, name in ipairs(recipe and recipe.needs or {}) do
+        if not Prof.TOOL_ITEMS[name] then
+            local made = Prof.STATIONS[name]
+            list[#list + 1] = { name = name, station = true, x = 0, y = 0, faction = "",
+                blueprint = made and made.item, blueprintProf = made and made.prof, placed = made and made.placed }
+        end
+    end
+    return list
 end
 
 --- Item IDs of the tools a recipe needs in the bags: what the profession window said, else
@@ -635,9 +673,6 @@ function Prof.Cooldown(key, recipe)
     return recipe.cooldownHours or nil
 end
 
--- A cooldown this short only spreads the crafts over a few hours: the recipe is not held back
-Prof.SHORT_COOLDOWN = 12
-
 local function PlayerFaction()
     local faction = UnitFactionGroup and UnitFactionGroup("player")
     return faction == "Horde" and "H" or "A"
@@ -723,7 +758,10 @@ function Prof.Trainers(key, cap)
             end
         end
     end
+    -- the zone the character stands in first (the game names zones in English on this client)
+    local here = GetRealZoneText and GetRealZoneText() or nil
     table.sort(list, function(a, b)
+        if here and (a.zone == here) ~= (b.zone == here) then return a.zone == here end
         if a.cap ~= b.cap then return a.cap < b.cap end
         return a.name < b.name
     end)
@@ -1047,11 +1085,25 @@ local function ToolWeight(key, recipe, options)
             local toolRecipe = Recipes(key).byProduct[item]
             local cost = toolRecipe and CraftCost(key, toolRecipe, toolRecipe.orange or 1)
             if cost then cost = cost + (select(2, LearnCost(toolRecipe, options)) or 0) end
-            total = total + (cost or BuyPrice(item) or 0)
+            -- whichever is cheaper: making it or buying it
+            local buy = BuyPrice(item)
+            if buy and (not cost or buy < cost) then cost = buy end
+            total = total + (cost or 0)
         end
     end
     return total
 end
+
+--- True when a recipe needs a tool the player chose to do without (options.avoidTools), unless
+--- the character already has that tool.
+local function Avoided(key, recipe, options)
+    if not options.avoidTools then return false end
+    for _, item in ipairs(Prof.ToolsFor(key, recipe)) do
+        if options.avoidTools[item] and not (options.owned and options.owned(item) > 0) then return true end
+    end
+    return false
+end
+Prof.Avoided = Avoided
 
 ------------------------------------------------------------------------
 -- Skill-up odds
@@ -1093,7 +1145,7 @@ local function Candidates(key, from, to, options, result)
             learnUnknown = learnUnknown, costs = {}, sale = sale,
             value = max(sale * (options.saleWeight or 1), credit),
             cooldown = cooldown,
-            blocked = cooldown and cooldown >= Prof.SHORT_COOLDOWN and not options.cooldown or nil }
+            blocked = cooldown and not options.cooldown or nil }
         candidates[#candidates + 1] = candidate
         return candidate
     end
@@ -1114,7 +1166,7 @@ local function Candidates(key, from, to, options, result)
         end
     else
         for _, recipe in ipairs(AllRecipes(key, options)) do
-            if recipe.orange < to and recipe.grey > from then
+            if recipe.orange < to and recipe.grey > from and not Avoided(key, recipe, options) then
                 local learn, learnReal, learnUnknown = LearnCost(recipe, options)
                 -- a tool only some recipes need (the Philosopher's Stone) weighs on choosing them
                 if learn and learn < GAP_ONLY then learn = learn + ToolWeight(key, recipe, options) end
@@ -1462,6 +1514,8 @@ function Prof.Build(key, from, to, last, options, result, candidates, CostAt, pe
             -- a cooldown: one craft, then wait (days the step takes at the least)
             cooldown = candidate.cooldown, days = candidate.cooldown and (crafts - 1) * candidate.cooldown / 24 or nil,
             picked = candidate.picked,
+            -- held back by the options, used only because nothing else priced gives skill here
+            noOther = candidate.blocked and not candidate.picked or nil,
         }
         if step.cooldown then result.cooldownSteps = (result.cooldownSteps or 0) + 1 end
         -- disenchanting: more pieces than the pool holds means buying dearer gear than priced
@@ -1492,16 +1546,25 @@ function Prof.Build(key, from, to, last, options, result, candidates, CostAt, pe
                         local craftable = toolRecipe ~= nil
                         local each, learn = nil, 0
                         -- made only once the skill reaches it
-                        if toolRecipe and (toolRecipe.orange or 0) <= step.from then
+                        local tooLow = toolRecipe and (toolRecipe.orange or 0) > step.from or nil
+                        if toolRecipe and not tooLow then
                             each = CraftCost(key, toolRecipe, step.from)
                             learn = select(2, LearnCost(toolRecipe, options)) or 0
                         end
-                        -- not craftable at that skill (or unpriced): bought, so no recipe to learn
-                        if not each then each, toolRecipe, learn = BuyPrice(item), nil, 0 end
+                        -- bought (Auction House or vendor) when it cannot be made yet, its making has
+                        -- no price, or buying it costs less than making it; then there is no recipe to learn
+                        if ns.Scan and ns.Scan.AddInterest then ns.Scan.AddInterest(item) end -- keep its price history
+                        local buy, how = BuyPrice(item)
+                        if buy and (not each or buy < each + learn) then
+                            each, toolRecipe, learn = buy, nil, 0
+                        elseif not each then
+                            toolRecipe = nil
+                        end
                         local tool = { kind = "tool", item = item, recipe = toolRecipe, name = Prof.ItemName(item),
                             from = step.from, to = step.from, crafts = 1, each = each, learn = learn,
-                            cost = (each or 0) + learn, rod = Prof.IsRod(item) or nil,
-                            tooLow = craftable and not toolRecipe or nil, forStep = step.name }
+                            cost = (each or 0) + learn, rod = Prof.IsRod(item) or nil, station = Prof.IsPlacedStation(item) or nil,
+                            tooLow = tooLow, craftable = craftable or nil, buyHow = not toolRecipe and buy and how or nil,
+                            noPrice = not each or nil, forStep = step.name }
                         withTools[#withTools + 1] = tool
                         result.total = result.total + tool.cost
                     end
@@ -1780,6 +1843,12 @@ function Prof.Plan(key, from, to, options)
         options.lock = options.previous
         local kept = PlanOnce(key, from, to, options)
         options.lock = nil
+        -- not when it waits on a cooldown the options now leave out (unless the player picked it)
+        if kept and not options.cooldown then
+            for _, step in ipairs(kept.steps) do
+                if step.cooldown and not step.picked then kept = nil break end
+            end
+        end
         -- a kept plan must also stay within the gold limit, unless the new one does not either
         if kept and not (Reach(best) > Reach(kept)) and (Fits(kept) or not Fits(best)) then
             local margin = max(STICK_MIN, math.abs(Score(kept)) * STICK_SHARE)
