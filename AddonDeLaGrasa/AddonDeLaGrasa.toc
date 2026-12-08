@@ -22,6 +22,7 @@ ProfData.lua
 ProfForever.lua
 ProfEnchanting.lua
 ProfSources.lua
+ProfTools.lua
 ProfGame.lua
 Professions.lua
 ItemIndex.lua

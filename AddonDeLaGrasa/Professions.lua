@@ -191,13 +191,92 @@ Prof.RODS = {
     { from = 200, item = 11145 }, -- Runed Truesilver Rod
     { from = 290, item = 16207 }, -- Runed Arcanite Rod
 }
+--- The tools (item IDs) the game says a recipe needs: from the profession window, else from
+--- ProfTools.lua (read from the game's windows). nil when the game has not said.
+local function KnownTools(recipe)
+    if recipe.needs then
+        local list = {}
+        for _, name in ipairs(recipe.needs) do
+            local item = Prof.TOOL_ITEMS[name]
+            if item then list[#list + 1] = item end
+        end
+        return list
+    end
+    local id = recipe.recipeID or recipe.spellID
+    return id and id > 0 and ns.ProfTools and ns.ProfTools[id] or nil
+end
+
 function Prof.RodFor(recipe)
+    local known = KnownTools(recipe)
+    if known then
+        for _, item in ipairs(known) do
+            if Prof.IsRod(item) then return item end
+        end
+        return nil
+    end
+    -- the game has not said: estimated from the enchant's learn level
     if not recipe.enchant then return nil end
     local rod
     for _, tier in ipairs(Prof.RODS) do
         if recipe.orange >= tier.from then rod = tier.item end
     end
     return rod
+end
+
+function Prof.IsRod(item)
+    for _, tier in ipairs(Prof.RODS) do
+        if tier.item == item then return true end
+    end
+    return false
+end
+
+-- Tools the profession window names that are items to carry (workstations like an Anvil or a
+-- Forge are places, not items, and are only mentioned).
+Prof.TOOL_ITEMS = {
+    ["Philosopher's Stone"] = 9149,
+    ["Blacksmith Hammer"] = 5956,
+    ["Arclight Spanner"] = 6219,
+    ["Gyromatic Micro-Adjustor"] = 10498,
+    ["Flint and Tinder"] = 4471,
+    ["Runed Copper Rod"] = 6218,
+    ["Runed Silver Rod"] = 6339,
+    ["Runed Golden Rod"] = 11130,
+    ["Runed Truesilver Rod"] = 11145,
+    ["Runed Arcanite Rod"] = 16207,
+}
+
+-- What the recipes that need the Philosopher's Stone make (the transmutes, Elemental Fire,
+-- Refined Scale of Onyxia, Legionite), for when the game has not said what a recipe needs
+local TRANSMUTED = { [3577] = true, [6037] = true, [12360] = true, [7076] = true, [7078] = true,
+    [7080] = true, [7082] = true, [12803] = true, [12808] = true, [7068] = true, [17967] = true, [251290] = true }
+
+local function IsTransmute(key, recipe)
+    local name = recipe.gameName or recipe.name
+    if name and name:find("^Transmute") then return true end
+    if recipe.product and TRANSMUTED[recipe.product] then return true end
+    local entry = Prof.SourceOf(key, recipe)
+    return entry and entry.r and entry.r:find("Transmute") and true or false
+end
+
+--- Item IDs of the tools a recipe needs in the bags: what the profession window said, else
+--- what is known without it (a transmute needs the Philosopher's Stone, smithing a hammer).
+function Prof.ToolsFor(key, recipe)
+    local list = {}
+    if not recipe or recipe.disenchant then return list end
+    local known = KnownTools(recipe)
+    if known then
+        for _, item in ipairs(known) do list[#list + 1] = item end
+        return list
+    end
+    -- the game has not said: what is known without it
+    local rod = Prof.RodFor(recipe)
+    if rod then list[1] = rod end
+    if key == "Alchemy" and IsTransmute(key, recipe) then
+        list[#list + 1] = 9149
+    elseif key == "Blacksmithing" then
+        list[#list + 1] = 5956
+    end
+    return list
 end
 
 local function EnchantingList(key, game, known, result)
@@ -223,6 +302,7 @@ local function EnchantingList(key, game, known, result)
         used[recipeID] = true
         recipe.recipeID, recipe.inGame, recipe.gameName = recipeID, true, entry.n
         recipe.needs = entry.q
+        recipe.gameCooldown = entry.cd
         recipe.known = known[recipeID] and true or nil
         if entry.r and #entry.r > 0 then recipe.reagents, recipe.incomplete = GameReagents(entry.r), nil end
         if entry.p then recipe.product, recipe.enchant = entry.p, nil end
@@ -279,7 +359,7 @@ local function EnchantingList(key, game, known, result)
                         yellow = floor(orange + 0.5 * (entry.g - orange) + 0.5),
                         green = floor(orange + 0.75 * (entry.g - orange) + 0.5),
                         reagents = GameReagents(entry.r), recipeID = recipeID, inGame = true, gameName = entry.n,
-                        needs = entry.q,
+                        needs = entry.q, gameCooldown = entry.cd,
                         known = known[recipeID] and true or nil, isNew = true,
                         est = { yellow = "estimate", green = "estimate", learn = (not trainer) and "observed" or nil },
                         source = (trainer or known[recipeID]) and "trainer" or "unknown",
@@ -390,6 +470,7 @@ local function Recipes(key)
             local entry = match.entry
             recipe.recipeID, recipe.inGame, recipe.gameName = match.id, true, entry.n
             recipe.needs = entry.q
+            recipe.gameCooldown = entry.cd
             recipe.known = known[match.id] and true or nil
             if entry.r and #entry.r > 0 then recipe.reagents = GameReagents(entry.r) end
             recipe.yield = entry.y or recipe.yield
@@ -439,7 +520,7 @@ local function Recipes(key)
                         yellow = floor(orange + ratioY * (entry.g - orange) + 0.5),
                         green = floor(orange + ratioG * (entry.g - orange) + 0.5),
                         reagents = GameReagents(entry.r), recipeID = recipeID, inGame = true, gameName = entry.n,
-                        needs = entry.q,
+                        needs = entry.q, gameCooldown = entry.cd,
                         known = known[recipeID] and true or nil, isNew = true,
                         est = { yellow = "estimate", green = "estimate", learn = (not trainer) and "observed" or nil },
                     }
@@ -533,15 +614,29 @@ function Prof.SourceOf(key, recipe)
     return sourceByName[key][string.lower(Prof.RecipeName(recipe))]
 end
 
+-- Cooldowns the sources leave out, by what the recipe makes: Forever's "lesser transmutations"
+-- (Iron to Gold, Mithril to Truesilver) can be done once an hour.
+local COOLDOWN_BY_PRODUCT = { Alchemy = { [3577] = 1, [6037] = 1 } }
+
 --- Hours a recipe has to wait between two crafts, or nil.
 function Prof.Cooldown(key, recipe)
     -- (kept on the recipe: the planner asks for every recipe on every round)
     if recipe.cooldownHours == nil then
         local entry = Prof.SourceOf(key, recipe)
-        recipe.cooldownHours = entry and entry.cd or false
+        local extra = COOLDOWN_BY_PRODUCT[key] and recipe.product and COOLDOWN_BY_PRODUCT[key][recipe.product]
+        -- what the game's own description said wins (0: it said nothing about a cooldown)
+        local game = recipe.gameCooldown
+        if game and game > 0 then
+            recipe.cooldownHours = game
+        else
+            recipe.cooldownHours = (entry and entry.cd) or extra or false
+        end
     end
     return recipe.cooldownHours or nil
 end
+
+-- A cooldown this short only spreads the crafts over a few hours: the recipe is not held back
+Prof.SHORT_COOLDOWN = 12
 
 local function PlayerFaction()
     local faction = UnitFactionGroup and UnitFactionGroup("player")
@@ -941,6 +1036,23 @@ local function LearnCost(recipe, options)
     return GAP_ONLY, 0, true
 end
 
+--- What the tools a recipe needs would cost, for choosing between recipes: tools every recipe of
+--- the profession needs anyway (runed rods, the Blacksmith Hammer) and owned tools weigh nothing.
+local UNIVERSAL_TOOL = { [5956] = true }
+local function ToolWeight(key, recipe, options)
+    local total = 0
+    for _, item in ipairs(Prof.ToolsFor(key, recipe)) do
+        if not UNIVERSAL_TOOL[item] and not Prof.IsRod(item)
+            and not (options.owned and options.owned(item) > 0) then
+            local toolRecipe = Recipes(key).byProduct[item]
+            local cost = toolRecipe and CraftCost(key, toolRecipe, toolRecipe.orange or 1)
+            if cost then cost = cost + (select(2, LearnCost(toolRecipe, options)) or 0) end
+            total = total + (cost or BuyPrice(item) or 0)
+        end
+    end
+    return total
+end
+
 ------------------------------------------------------------------------
 -- Skill-up odds
 ------------------------------------------------------------------------
@@ -980,7 +1092,8 @@ local function Candidates(key, from, to, options, result)
         local candidate = { recipe = recipe, learn = learn, learnReal = learnReal,
             learnUnknown = learnUnknown, costs = {}, sale = sale,
             value = max(sale * (options.saleWeight or 1), credit),
-            cooldown = cooldown, blocked = cooldown and not options.cooldown or nil }
+            cooldown = cooldown,
+            blocked = cooldown and cooldown >= Prof.SHORT_COOLDOWN and not options.cooldown or nil }
         candidates[#candidates + 1] = candidate
         return candidate
     end
@@ -1003,6 +1116,8 @@ local function Candidates(key, from, to, options, result)
         for _, recipe in ipairs(AllRecipes(key, options)) do
             if recipe.orange < to and recipe.grey > from then
                 local learn, learnReal, learnUnknown = LearnCost(recipe, options)
+                -- a tool only some recipes need (the Philosopher's Stone) weighs on choosing them
+                if learn and learn < GAP_ONLY then learn = learn + ToolWeight(key, recipe, options) end
                 -- the most it can ever be crafted with: the highest skill it is used at
                 local cost = learn and CraftCost(key, recipe, min(to, recipe.grey) - 1)
                 if cost then
@@ -1359,37 +1474,42 @@ function Prof.Build(key, from, to, last, options, result, candidates, CostAt, pe
         s = stop + 1
     end
 
-    -- Enchanting: every enchant needs its runed rod in the bags. Made (or bought) once, right
-    -- before the first enchant that needs it, unless the character has it or the plan makes it.
-    if key == "Enchanting" then
+    -- Tools a recipe needs in the bags (a runed rod, the Philosopher's Stone, a Blacksmith
+    -- Hammer...): made (or bought) once, right before the first step that needs it, unless the
+    -- character has it or the plan makes it.
+    do
         local covered = {}
         for _, step in ipairs(result.steps) do
-            if step.recipe.product then covered[step.recipe.product] = true end
+            if step.recipe and step.recipe.product then covered[step.recipe.product] = true end
         end
-        local withRods = {}
+        local withTools = {}
         for _, step in ipairs(result.steps) do
-            local rod = Prof.RodFor(step.recipe)
-            if rod and not covered[rod] then
-                covered[rod] = true
-                if not (options.owned and options.owned(rod) > 0) then
-                    local rodRecipe = Recipes(key).byProduct[rod]
-                    local each, learn = nil, 0
-                    if rodRecipe then
-                        each = CraftCost(key, rodRecipe, step.from)
-                        learn = select(2, LearnCost(rodRecipe, options)) or 0
+            for _, item in ipairs(step.kind == "craft" and Prof.ToolsFor(key, step.recipe) or {}) do
+                if not covered[item] then
+                    covered[item] = true
+                    if not (options.owned and options.owned(item) > 0) then
+                        local toolRecipe = Recipes(key).byProduct[item]
+                        local craftable = toolRecipe ~= nil
+                        local each, learn = nil, 0
+                        -- made only once the skill reaches it
+                        if toolRecipe and (toolRecipe.orange or 0) <= step.from then
+                            each = CraftCost(key, toolRecipe, step.from)
+                            learn = select(2, LearnCost(toolRecipe, options)) or 0
+                        end
+                        -- not craftable at that skill (or unpriced): bought, so no recipe to learn
+                        if not each then each, toolRecipe, learn = BuyPrice(item), nil, 0 end
+                        local tool = { kind = "tool", item = item, recipe = toolRecipe, name = Prof.ItemName(item),
+                            from = step.from, to = step.from, crafts = 1, each = each, learn = learn,
+                            cost = (each or 0) + learn, rod = Prof.IsRod(item) or nil,
+                            tooLow = craftable and not toolRecipe or nil, forStep = step.name }
+                        withTools[#withTools + 1] = tool
+                        result.total = result.total + tool.cost
                     end
-                    -- not craftable at that skill (or unpriced): bought, so no recipe to learn
-                    if not each then each, rodRecipe, learn = BuyPrice(rod), nil, 0 end
-                    local tool = { kind = "tool", item = rod, recipe = rodRecipe, name = Prof.ItemName(rod),
-                        from = step.from, to = step.from, crafts = 1, each = each, learn = learn,
-                        cost = (each or 0) + learn }
-                    withRods[#withRods + 1] = tool
-                    result.total = result.total + tool.cost
                 end
             end
-            withRods[#withRods + 1] = step
+            withTools[#withTools + 1] = step
         end
-        result.steps = withRods
+        result.steps = withTools
     end
 
     -- training reminders where a rank cap is crossed, unless the character already has

@@ -1598,7 +1598,7 @@ end
 --- A cooldown's length: "4 days", "23 h".
 local function HoursText(hours)
     if hours >= 24 then return format(L.PROF_CD_DAYS, floor(hours / 24 + 0.5)) end
-    return format(L.PROF_CD_HOURS, hours)
+    return format(L.PROF_CD_HOURS, floor(hours + 0.5))
 end
 
 --- Where to get a recipe the character does not know, in a few words: the first vendor of its
@@ -1651,6 +1651,21 @@ local function StepNotes(step)
     return table.concat(notes, "   ")
 end
 
+--- What a tool step is for: made, bought because the skill cannot make it yet, or bought.
+--- With `withWhere`, a recipe still to learn adds where to get it.
+local function ToolText(step, withWhere)
+    local text
+    if step.recipe then
+        text = format(L.PROF_TOOL_CRAFT, step.forStep or "?")
+        if withWhere and not step.recipe.known then text = text .. "   " .. WhereText(step.recipe) end
+    elseif step.tooLow then
+        text = format(L.PROF_TOOL_BUY, step.forStep or "?")
+    else
+        text = format(L.PROF_TOOL_BOUGHT, step.forStep or "?")
+    end
+    return text
+end
+
 local function ProfStepTooltip(row, step)
     if not GameTooltip then return end
     AnchorTooltip(row, step.kind == "craft" and ItemOf(step) or nil)
@@ -1671,8 +1686,8 @@ local function ProfStepTooltip(row, step)
         -- a runed rod the enchants need
         AnchorTooltip(row, step.item)
         PairLine(L.PROF_COL_COST, ns.Money(step.cost))
-        DimLine(step.recipe and L.PROF_TOOL_CRAFT or L.PROF_TOOL_BUY)
-        DimLine(L.PROF_TOOL_TT)
+        DimLine(ToolText(step, true))
+        if step.rod then DimLine(L.PROF_TOOL_TT) end
         GameTooltip:Show()
         return
     end
@@ -1702,7 +1717,7 @@ local function ProfStepTooltip(row, step)
     PairLine(L.PROF_TT_SOURCE, recipe.known and SourceText(recipe) or WhereText(recipe, step.learnUnknown))
     if step.cooldown then
         PairLine(format(L.PROF_CD_EVERY, HoursText(step.cooldown)),
-            BAD_HEX .. format(L.PROF_CD_STEP, step.crafts, floor((step.days or 0) + 0.5)) .. "|r")
+            BAD_HEX .. format(L.PROF_CD_STEP, step.crafts, HoursText((step.days or 0) * 24)) .. "|r")
     end
     if recipe.needs then DimLine(format(L.PROF_NEEDS, table.concat(recipe.needs, ", "))) end
     if step.picked then DimLine(ACCENT_HEX .. L.PROF_PICKED .. "|r") end
@@ -2096,7 +2111,7 @@ local function BuildProfPage()
                         ACCENT_HEX .. format(L.PROF_TRAIN, step.name) .. "|r")
                 end
                 if step.kind == "tool" then
-                    return IconText(ns.ItemIcon(step.item), ACCENT_HEX .. format(L.PROF_TOOL, step.name) .. "|r")
+                    return IconText(ns.ItemIcon(step.item), ACCENT_HEX .. format(step.recipe and L.PROF_TOOL or L.PROF_TOOL_GET, step.name) .. "|r")
                 end
                 local icon
                 if step.recipe.disenchant then icon = "Interface\\Icons\\INV_Enchant_Disenchant"
@@ -2109,7 +2124,7 @@ local function BuildProfPage()
                     return format(L.PROF_TRAIN_SUB, step.rank.skill, step.rank.level, step.at)
                 end
                 if step.kind == "tool" then
-                    return step.recipe and L.PROF_TOOL_CRAFT or L.PROF_TOOL_BUY
+                    return ToolText(step, true)
                 end
                 if step.recipe.disenchant then
                     return Thresholds(step.recipe) .. "  " .. ConfidenceText(step.recipe) .. "   " .. DIM_HEX
@@ -2272,7 +2287,7 @@ local function BuildProfPage()
             sub = function(alt)
                 if alt.learnUnknown then return BAD_HEX .. L.PROF_ALT_UNKNOWN .. "|r" end
                 if alt.learn and alt.learn > 0 then return DIM_HEX .. format(L.PROF_ALT_LEARN, ns.Money(alt.learn)) .. "|r" end
-                if alt.days then return BAD_HEX .. format(L.PROF_CD_DAYS, floor(alt.days + 0.5)) .. "|r" end
+                if alt.days then return BAD_HEX .. HoursText(alt.days * 24) .. "|r" end
                 return ""
             end },
         { title = "", width = 100, button = L.PROF_USE, onClick = function(alt)
@@ -2324,9 +2339,10 @@ local function BuildProfPage()
             details.alts:SetData({}, "")
             details.alts:Hide()
         elseif step.kind == "tool" then
-            details.title:SetText(format(L.PROF_TOOL, step.name))
-            lines[#lines + 1] = step.recipe and L.PROF_TOOL_CRAFT or L.PROF_TOOL_BUY
-            lines[#lines + 1] = DIM_HEX .. L.PROF_TOOL_TT .. "|r"
+            details.title:SetText(format(step.recipe and L.PROF_TOOL or L.PROF_TOOL_GET, step.name))
+            lines[#lines + 1] = ToolText(step)
+            if step.recipe and not step.recipe.known then lines[#lines + 1] = WhereText(step.recipe) end
+            if step.rod then lines[#lines + 1] = DIM_HEX .. L.PROF_TOOL_TT .. "|r" end
             details.placesTitle:SetText(L.PROF_DETAILS_PLACES)
             details.altTitle:SetText("")
             details.alts:SetData({}, "")
@@ -2357,7 +2373,7 @@ local function BuildProfPage()
             for _, line in ipairs(entry and entry.t or {}) do lines[#lines + 1] = line end
             if step.cooldown then
                 lines[#lines + 1] = BAD_HEX .. format(L.PROF_CD_EVERY, HoursText(step.cooldown)) .. "  ·  "
-                    .. format(L.PROF_CD_STEP, step.crafts, floor((step.days or 0) + 0.5)) .. "|r"
+                    .. format(L.PROF_CD_STEP, step.crafts, HoursText((step.days or 0) * 24)) .. "|r"
             end
             if recipe.needs then lines[#lines + 1] = format(L.PROF_NEEDS, table.concat(recipe.needs, ", ")) end
             if recipe.enchant then

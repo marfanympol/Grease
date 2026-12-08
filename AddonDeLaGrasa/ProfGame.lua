@@ -135,6 +135,33 @@ local function Requirements(recipeID)
     return #names > 0 and names or nil
 end
 
+-- How a recipe's description says it has a cooldown ("may only be performed once per hour").
+local NUMBER_WORDS = { one = 1, two = 2, three = 3, four = 4, five = 5, six = 6, seven = 7,
+    dos = 2, tres = 3, cuatro = 4, cinco = 5, seis = 6, siete = 7 }
+local function Count(text)
+    return tonumber(text) or NUMBER_WORDS[text]
+end
+
+--- Hours between two crafts as the recipe's description says, or nil.
+local function DescribedCooldown(recipeID)
+    if not (TS and TS.GetRecipeDescription) then return nil end
+    local ok, text = pcall(TS.GetRecipeDescription, recipeID)
+    if not ok or type(text) ~= "string" or text == "" then return nil end
+    text = text:lower()
+    if text:find("once per hour") or text:find("once an hour") or text:find("una vez por hora")
+        or text:find("una vez cada hora") then return 1 end
+    if text:find("once per day") or text:find("once a day") or text:find("once every day")
+        or text:find("una vez al d") or text:find("una vez por d") or text:find("una vez cada d.a[^s]") then return 24 end
+    local n, unit = text:match("once every (%w+) (%a+)")
+    if not n then n, unit = text:match("una vez cada (%w+) (%a+)") end
+    n = n and Count(n)
+    if n and unit then
+        if unit:find("^hour") or unit:find("^hora") then return n end
+        if unit:find("^day") or unit:find("^d") then return n * 24 end
+    end
+    return nil
+end
+
 --- Reads every recipe of the open profession window. Returns the number read.
 function Game.Capture()
     if not ns.db then return 0 end
@@ -152,6 +179,8 @@ function Game.Capture()
                 local entry = store.recipes[recipeID] or {}
                 entry.n, entry.p, entry.y, entry.r = info.name, product, yield, reagents
                 entry.q = Requirements(recipeID)
+                -- 0: the description was read and names no cooldown
+                entry.cd = DescribedCooldown(recipeID) or (TS.GetRecipeDescription and 0 or nil)
                 if info.maxTrivialLevel and info.maxTrivialLevel > 0 then entry.g = info.maxTrivialLevel end
                 if info.learned then
                     learned[recipeID] = true
