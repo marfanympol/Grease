@@ -444,6 +444,8 @@ local function CreateList(parent, columns, height, width, rowHeight)
     rowHeight = rowHeight or ROW_HEIGHT
     local list = CreateFrame("Frame", nil, parent)
     list:SetSize(width, height)
+    UI.lists = UI.lists or {}
+    UI.lists[#UI.lists + 1] = list -- for the light refresh (see UI.Refresh)
     list.columns = columns
     list.data = {}
     list.rows = {}
@@ -1706,8 +1708,34 @@ local function ToolText(step, withWhere)
     return text
 end
 
+local function CraftReagents(entry)
+    local parts = {}
+    for _, reagent in ipairs(entry.via and entry.via.reagents or {}) do
+        parts[#parts + 1] = (reagent.count * entry.crafts) .. " " .. ns.Prof.ItemName(reagent.id)
+    end
+    return table.concat(parts, " + ")
+end
+
+--- "12 from 24 Linen Cloth" (plus where to learn the recipe when it is not known yet).
+local function PrepText(step)
+    local text = format(L.PROF_PREP_SUB, step.quantity, CraftReagents({ via = step.recipe, crafts = step.crafts }))
+    -- only when the profession window was read: otherwise "not known" is a guess
+    if not step.recipe.known and profPlan and ns.ProfGame.Get(profPlan.key) then
+        text = text .. "  ·  " .. ACCENT_HEX .. L.PROF_PREP_LEARN .. "|r"
+    end
+    return text
+end
+
 local function ProfStepTooltip(row, step)
     if not GameTooltip then return end
+    if step.kind == "prep" then
+        AnchorTooltip(row, step.item)
+        GameTooltip:AddLine(format(L.PROF_PREP, step.name), COLOR.good[1], COLOR.good[2], COLOR.good[3])
+        DimLine(PrepText(step))
+        DimLine(step.start and L.PROF_PREP_TT_START or format(L.PROF_PREP_TT_LATER, step.from))
+        GameTooltip:Show()
+        return
+    end
     AnchorTooltip(row, step.kind == "craft" and ItemOf(step) or nil)
     if step.kind == "train" then
         GameTooltip:AddLine(format(L.PROF_TRAIN, step.name), COLOR.accent[1], COLOR.accent[2], COLOR.accent[3])
@@ -1809,14 +1837,6 @@ local function ShopParents(entry)
 end
 
 --- "24 Linen Cloth + 1 Coarse Thread": everything a crafted row's crafts use.
-local function CraftReagents(entry)
-    local parts = {}
-    for _, reagent in ipairs(entry.via and entry.via.reagents or {}) do
-        parts[#parts + 1] = (reagent.count * entry.crafts) .. " " .. ns.Prof.ItemName(reagent.id)
-    end
-    return table.concat(parts, " + ")
-end
-
 local function ShopTooltip(row, entry)
     if not GameTooltip then return end
     if not AnchorTooltip(row, ItemOf(entry)) then GameTooltip:AddLine(entry.name, 1, 1, 1) end
@@ -1864,6 +1884,87 @@ local function ShopTooltip(row, entry)
     GameTooltip:Show()
 end
 
+------------------------------------------------------------------------
+-- Professions route (all the character's professions at once)
+------------------------------------------------------------------------
+local RouteUI = {} -- helpers of the route view (one local: this file is near Lua's limit of 200)
+
+function RouteUI.ProfLabel(key)
+    local info = ns.Prof.BY_KEY[key]
+    return info and L[info.label] or key
+end
+
+--- "Auction House (Orgrimmar)", or the NPC's name.
+function RouteUI.StopTitle(stop)
+    local site = stop.site
+    if site.kind ~= "city" then return site.name end
+    local auction = false
+    for _, errand in ipairs(stop.errands) do if errand.kind == "ah" then auction = true end end
+    return format("%s (%s)", auction and L.PROF_ROUTE_AUCTION or L.PROF_ROUTE_SUPPLIES, site.name)
+end
+
+function RouteUI.ErrandText(errand)
+    local prof = RouteUI.ProfLabel(errand.key)
+    if errand.kind == "ah" then return format(L.PROF_ROUTE_DO_AH, #errand.items, prof) end
+    if errand.kind == "supplies" then return format(L.PROF_ROUTE_DO_SUPPLIES, #errand.items, prof) end
+    if errand.kind == "recipe" then return format(L.PROF_ROUTE_DO_RECIPE, ns.Prof.ItemName(errand.items[1].id)) end
+    local parts = {}
+    for _, rank in ipairs(errand.ranks or {}) do parts[#parts + 1] = L[rank.label] end
+    if errand.recipes and #errand.recipes > 0 then parts[#parts + 1] = format(L.PROF_ROUTE_RECIPES, #errand.recipes) end
+    return format(L.PROF_ROUTE_DO_TRAIN, prof, table.concat(parts, ", "))
+end
+
+--- "Alchemy 112 > 125,  Tailoring 80 > 150"
+function RouteUI.CraftText(craft)
+    local parts = {}
+    for _, step in ipairs(craft) do
+        parts[#parts + 1] = format("%s %d > %d", RouteUI.ProfLabel(step.key), step.from or 0, step.to)
+    end
+    return table.concat(parts, ",  ")
+end
+
+function RouteUI.RowTooltip(row, item)
+    if not GameTooltip then return end
+    AnchorTooltip(row)
+    if item.kind == "craft" then
+        GameTooltip:AddLine(L.PROF_ROUTE_CRAFT, 1, 1, 1)
+        GameTooltip:AddLine(RouteUI.CraftText(item.craft), COLOR.accent[1], COLOR.accent[2], COLOR.accent[3], true)
+        DimLine(item.last and L.PROF_ROUTE_CRAFT_LAST or L.PROF_ROUTE_CRAFT_TT)
+    elseif item.kind == "trip" then
+        local trip = item.trip
+        GameTooltip:AddLine(format(trip.now and L.PROF_ROUTE_TRIP_NOW or L.PROF_ROUTE_TRIP, trip.index), 1, 1, 1)
+        PairLine(L.PROF_ROUTE_COL_TRAVEL, ns.Route.FormatTime(trip.seconds))
+        if trip.cost > 0 then PairLine(L.PROF_COL_COST, ns.Money(trip.cost)) end
+        DimLine(L.PROF_ROUTE_TRIP_TT)
+    elseif item.kind == "missing" then
+        GameTooltip:AddLine(RouteUI.ErrandText(item.errand), 1, 1, 1)
+        DimLine(L.PROF_ROUTE_NOWHERE_SUB)
+    else
+        local stop = item.stop
+        GameTooltip:AddLine(stop.order .. ". " .. RouteUI.StopTitle(stop), 1, 1, 1)
+        PairLine(L.COL_ZONE, stop.site.zone or "?")
+        for _, errand in ipairs(stop.errands) do
+            GameTooltip:AddLine(" ")
+            GameTooltip:AddLine(RouteUI.ErrandText(errand), COLOR.accent[1], COLOR.accent[2], COLOR.accent[3], true)
+            for _, entry in ipairs(errand.items or {}) do
+                PairLine(entry.n .. " x " .. ns.Prof.ItemName(entry.id), entry.cost and ns.Money(entry.cost) or (DIM_HEX .. L.NO_PRICE .. "|r"))
+            end
+            for _, recipe in ipairs(errand.recipes or {}) do
+                PairLine(ns.Prof.RecipeName(recipe), recipe.trainerCost and ns.Money(recipe.trainerCost) or "")
+            end
+        end
+        GameTooltip:AddLine(" ")
+        if stop.leg then
+            GameTooltip:AddLine(UI.LegText(stop, true), 0.85, 0.86, 0.88, true)
+        else
+            DimLine(L.PROF_ROUTE_HERE)
+        end
+        if stop.site.approx then DimLine(L.PROF_ROUTE_APPROX_TT) end
+        GameTooltip:AddLine(L.PROF_ROUTE_CLICK, COLOR.accent[1], COLOR.accent[2], COLOR.accent[3], true)
+    end
+    GameTooltip:Show()
+end
+
 local function CreateProfButton(page, prof, index)
     local button = CreateFrame("Button", nil, page)
     button:SetSize(PROF_SIDE, 40)
@@ -1897,252 +1998,150 @@ local function CreateProfButton(page, prof, index)
     return button
 end
 
-local function BuildProfPage()
-    local page = CreatePage("prof", false)
+-- The professions page is built in parts: Lua refuses the whole file if one function uses more than 60
+-- outer locals, and BuildProfPage was over it.
 
-    local sideTitle = Text(page, "Header")
-    sideTitle:SetPoint("TOPLEFT", PAD + 2, -4)
-    sideTitle:SetText(L.PROF_PICK)
-    page.profButtons = {}
-    for index, prof in ipairs(ns.Prof.LIST) do page.profButtons[index] = CreateProfButton(page, prof, index) end
-
-    -- options: a dropdown opened from a button next to the page title
-    local options = CreateFrame("Frame", nil, page)
-    options:SetSize(340, 208)
-    options:SetFrameStrata("DIALOG")
-    local optionsBg = Rounded(options, "BACKGROUND", { 0.075, 0.082, 0.100, 0.99 })
-    optionsBg:SetAllPoints()
-    AddBorder(options, { 1, 1, 1, 0.12 })
-    AddShadow(options)
-    options:Hide()
-    -- a click anywhere else in the window closes it
-    local catcher = CreateFrame("Button", nil, page)
-    catcher:SetAllPoints(frame)
-    catcher:SetFrameStrata("DIALOG")
-    catcher:SetFrameLevel(max(1, options:GetFrameLevel() - 1))
-    catcher:SetScript("OnClick", function() options:Hide() end)
-    catcher:Hide()
-    options:SetScript("OnShow", function() catcher:Show() end)
-    options:SetScript("OnHide", function() catcher:Hide() end)
-    local optionsButton = CreateButton(frame, L.SET_OPTIONS, 100, function()
-        if options:IsShown() then options:Hide() else options:Show() end
-    end)
-    optionsButton.label:ClearAllPoints()
-    optionsButton.label:SetPoint("LEFT", 12, 0)
-    optionsButton.arrow = Shape(optionsButton, "chevron", "ARTWORK", COLOR.dim)
-    optionsButton.arrow:SetSize(10, 10)
-    optionsButton.arrow:SetTexCoord(0, 1, 1, 0) -- pointing down
-    optionsButton.arrow:SetPoint("RIGHT", -10, 0)
-    optionsButton:SetWidth((optionsButton.label:GetStringWidth() or 60) + 44)
-    optionsButton:SetPoint("LEFT", frame.pageTitle, "RIGHT", 16, 0)
-    optionsButton:Hide()
-    options:SetPoint("TOPLEFT", optionsButton, "BOTTOMLEFT", 0, -4)
-    page:HookScript("OnShow", function() optionsButton:Show() end)
-    page:HookScript("OnHide", function()
-        optionsButton:Hide()
-        options:Hide()
-    end)
-    page.options, page.optionsButton = options, optionsButton
-    page.vendor = CreateCheck(options, L.PROF_OPT_VENDOR,
-        function() return ns.db.profVendor end,
-        function(value) ns.db.profVendor = value; UI.Refresh() end)
-    page.vendor:SetPoint("TOPLEFT", options, "TOPLEFT", 14, -14)
-    page.drop = CreateCheck(options, L.PROF_OPT_DROP,
-        function() return ns.db.profDrop end,
-        function(value) ns.db.profDrop = value; UI.Refresh() end)
-    page.drop:SetPoint("TOPLEFT", options, "TOPLEFT", 14, -38)
-    -- Enchanting: buy cheap green and blue gear and disenchant it for skill and materials
-    page.disenchant = CreateCheck(options, L.PROF_OPT_DE,
-        function() return ns.db.profDisenchant end,
-        function(value) ns.db.profDisenchant = value; UI.Refresh() end)
-    page.disenchant:SetPoint("TOPLEFT", options, "TOPLEFT", 14, -62)
-    -- recipes that can only be crafted once every day or few days (Mooncloth, transmutes)
-    page.cooldown = CreateCheck(options, L.PROF_OPT_COOLDOWN,
-        function() return ns.db.profCooldown end,
-        function(value) ns.db.profCooldown = value; UI.Refresh() end)
-    page.cooldown:SetPoint("TOPLEFT", options, "TOPLEFT", 14, -86)
-    page.cooldown:HookScript("OnEnter", function(self)
-        if not GameTooltip then return end
-        GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
-        GameTooltip:AddLine(L.PROF_OPT_COOLDOWN, 1, 1, 1)
-        GameTooltip:AddLine(L.PROF_OPT_COOLDOWN_TT, COLOR.dim[1], COLOR.dim[2], COLOR.dim[3], true)
-        GameTooltip:Show()
-    end)
-    page.cooldown:HookScript("OnLeave", function() if GameTooltip then GameTooltip:Hide() end end)
-
-    local function SwitchTooltip(switch, title, body)
-        switch:SetScript("OnEnter", function(self)
+--- The route view of the professions page.
+function RouteUI.Build(page)
+    -- route view: every profession of the character together, trip by trip
+    local routeBar = CreateFrame("Frame", nil, page)
+    routeBar:SetPoint("TOPLEFT", PROF_X, -PROF_LIST_Y)
+    routeBar:SetSize(PROF_WIDTH, AIM_H - 6)
+    local routeBarBg = Rounded(routeBar, "BACKGROUND", COLOR.panel, 0, true)
+    routeBarBg:SetAllPoints()
+    AddBorder(routeBar, COLOR.border, true)
+    routeBar:Hide()
+    page.routeBar = routeBar
+    local function BarTooltip(button, title, text)
+        button:HookScript("OnEnter", function(self)
             if not GameTooltip then return end
-            GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+            GameTooltip:SetOwner(self, "ANCHOR_TOP")
             GameTooltip:AddLine(title, 1, 1, 1)
-            GameTooltip:AddLine(body, COLOR.dim[1], COLOR.dim[2], COLOR.dim[3], true)
+            GameTooltip:AddLine(text, COLOR.dim[1], COLOR.dim[2], COLOR.dim[3], true)
             GameTooltip:Show()
         end)
-        switch:SetScript("OnLeave", function() if GameTooltip then GameTooltip:Hide() end end)
+        button:HookScript("OnLeave", function() if GameTooltip then GameTooltip:Hide() end end)
     end
-    -- what the plan minimises: materials, or materials minus what the crafts sell for
-    page.profit = CreateSwitch(options,
-        function() return ns.db.profProfit and L.PROF_MODE_PROFIT or L.PROF_MODE_COST end,
-        function() return ns.db.profProfit end,
-        function(value) ns.db.profProfit = value; UI.Refresh() end)
-    page.profit:SetPoint("TOPLEFT", options, "TOPLEFT", 14, -114)
-    SwitchTooltip(page.profit, L.PROF_MODE_TITLE, L.PROF_MODE_TT)
-    -- cost - sale mode: the most gold the plan may ask for (empty = no limit)
-    local budgetLabel = Text(options, "Small")
-    budgetLabel:SetPoint("TOPLEFT", options, "TOPLEFT", 18, -148)
-    budgetLabel:SetText(L.PROF_BUDGET)
-    local budget = CreateFrame("EditBox", nil, options)
-    budget:SetSize(70, 22)
-    budget:SetPoint("LEFT", budgetLabel, "RIGHT", 8, 0)
-    budget:SetAutoFocus(false)
-    budget:SetNumeric(true)
-    budget:SetMaxLetters(7)
-    budget:SetFontObject("ChatFontNormal")
-    budget:SetJustifyH("CENTER")
-    local budgetBg = Rounded(budget, "BACKGROUND", COLOR.panel, 0, true)
-    budgetBg:SetAllPoints()
-    AddBorder(budget, { 1, 1, 1, 0.14 }, true)
-    local budgetUnit = Text(options, "Small")
-    budgetUnit:SetPoint("LEFT", budget, "RIGHT", 6, 0)
-    budgetUnit:SetText(L.PROF_BUDGET_UNIT)
-    local function BudgetText() return ns.db.profBudget and tostring(ns.db.profBudget) or "" end
-    local function CommitBudget(self)
-        local value = tonumber(self:GetText())
-        ns.db.profBudget = value and value > 0 and value or nil
-        self:SetText(BudgetText())
-        self:ClearFocus()
-        UI.Refresh()
-    end
-    budget:SetScript("OnEnterPressed", CommitBudget)
-    budget:SetScript("OnEditFocusLost", function(self)
-        if (tonumber(self:GetText()) or 0) ~= (ns.db.profBudget or 0) then CommitBudget(self) end
-    end)
-    budget:SetScript("OnEscapePressed", function(self)
-        self:SetText(BudgetText())
-        self:ClearFocus()
-    end)
-    budget:SetScript("OnEnter", function(self)
-        if not GameTooltip then return end
-        GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
-        GameTooltip:AddLine(L.PROF_BUDGET, 1, 1, 1)
-        GameTooltip:AddLine(L.PROF_BUDGET_TT, COLOR.dim[1], COLOR.dim[2], COLOR.dim[3], true)
-        GameTooltip:Show()
-    end)
-    budget:SetScript("OnLeave", function() if GameTooltip then GameTooltip:Hide() end end)
-    function budget:Sync()
-        if not self:HasFocus() then self:SetText(BudgetText()) end
-        local alpha = ns.db.profProfit and 1 or 0.4
-        self:SetAlpha(alpha)
-        budgetLabel:SetAlpha(alpha)
-        budgetUnit:SetAlpha(alpha)
-    end
-    page.budget = budget
-    -- keep the recipes of the plan shown now, whatever prices and bags do next
-    page.lock = CreateSwitch(options,
-        function() return ns.db.profLock and L.PROF_LOCK_ON or L.PROF_LOCK_OFF end,
-        function() return ns.db.profLock end,
-        function(value)
-            ns.db.profLock = value
-            wipe(ns.char.profLocks)
-            if value and profPlan and page.lockSig then
-                ns.char.profLocks[profPlan.key] = { sig = page.lockSig, steps = ns.Prof.LockOf(profPlan) }
-            end
-            UI.Refresh()
-        end)
-    page.lock:SetPoint("TOPLEFT", options, "TOPLEFT", 14, -174)
-    SwitchTooltip(page.lock, L.PROF_LOCK_TITLE, L.PROF_LOCK_TT)
-
-    -- top row: character switch, start, target and view
-    page.character = CreateSwitch(page, L.PROF_CHARACTER,
-        function() return ns.db.profCharacter end,
-        function(value) ns.db.profCharacter = value; UI.Refresh() end)
-    page.character:SetPoint("TOPLEFT", PROF_X, 0)
-    page.character:SetScript("OnEnter", function(self)
-        if not GameTooltip then return end
-        GameTooltip:SetOwner(self, "ANCHOR_BOTTOMRIGHT")
-        GameTooltip:AddLine(L.PROF_CHARACTER, 1, 1, 1)
-        GameTooltip:AddLine(L.PROF_CHARACTER_TT, COLOR.dim[1], COLOR.dim[2], COLOR.dim[3], true)
-        GameTooltip:Show()
-    end)
-    page.character:SetScript("OnLeave", function() if GameTooltip then GameTooltip:Hide() end end)
-
-    local fromLabel = Text(page, "Small")
-    fromLabel:SetPoint("LEFT", page.character, "RIGHT", 20, 0)
-    fromLabel:SetText(L.PROF_FROM)
-    local box = CreateFrame("EditBox", nil, page)
-    box:SetSize(52, 24)
-    box:SetPoint("LEFT", fromLabel, "RIGHT", 8, 0)
-    box:SetAutoFocus(false)
-    box:SetNumeric(true)
-    box:SetMaxLetters(3)
-    box:SetFontObject("ChatFontNormal")
-    box:SetJustifyH("CENTER")
-    local boxBg = Rounded(box, "BACKGROUND", COLOR.panel, 0, true)
-    boxBg:SetAllPoints()
-    AddBorder(box, { 1, 1, 1, 0.14 }, true)
-    local function CommitFrom(self)
-        local value = tonumber(self:GetText())
-        profFrom[ns.db.profKey] = value and max(1, min(299, value)) or nil
-        self:ClearFocus()
-        UI.Refresh()
-    end
-    box:SetScript("OnEnterPressed", CommitFrom)
-    box:SetScript("OnEditFocusLost", function(self)
-        if tonumber(self:GetText()) ~= page.fromValue then CommitFrom(self) end
-    end)
-    box:SetScript("OnEscapePressed", function(self)
-        self:SetText(tostring(page.fromValue or 1))
-        self:ClearFocus()
-    end)
-    page.fromBox = box
-    local toLabel = Text(page, "Small")
-    toLabel:SetPoint("LEFT", box, "RIGHT", 20, 0)
-    toLabel:SetText(L.PROF_TO)
-    page.targetChips = {}
-    local previous = toLabel
-    for _, target in ipairs(ns.Prof.TARGETS) do
-        local chip = CreateChip(page, tostring(target), function()
-            profTo[ns.db.profKey] = target
-            UI.Refresh()
-        end)
-        chip:SetWidth(50)
-        chip.target = target
-        chip:SetPoint("LEFT", previous, "RIGHT", previous == toLabel and 8 or 4, 0)
-        page.targetChips[#page.targetChips + 1] = chip
-        previous = chip
-    end
-
-    page.viewChips = {}
-    local viewPrevious
-    for _, view in ipairs({ "shop", "steps" }) do
-        local chip = CreateChip(page, view == "steps" and L.PROF_VIEW_STEPS or L.PROF_VIEW_SHOP, function()
-            profView = view
-            UI.Refresh()
-        end)
-        chip.view = view
-        if viewPrevious then
-            chip:SetPoint("RIGHT", viewPrevious, "LEFT", -4, 0)
-        else
-            chip:SetPoint("TOPRIGHT", -PAD, 0)
+    page.routeTomTom = CreateButton(routeBar, L.PROF_ROUTE_TOMTOM, 120, function()
+        local route = ns.ProfRoute.Get()
+        local trip = route and route.trips[1]
+        if not trip then return end
+        local points = {}
+        for _, stop in ipairs(trip.stops) do
+            local site = stop.site
+            points[#points + 1] = { mapID = site.mapID, x = site.x, y = site.y,
+                title = stop.order .. ". " .. RouteUI.StopTitle(stop) }
         end
-        page.viewChips[#page.viewChips + 1] = chip
-        viewPrevious = chip
+        local sent = ns.Map.SendPointsToTomTom(points)
+        if ns.Print then ns.Print(sent and format(L.PROF_ROUTE_SENT, sent) or L.PROF_ROUTE_NO_TOMTOM) end
+    end)
+    page.routeTomTom:SetHeight(22)
+    page.routeTomTom:SetPoint("RIGHT", -6, 0)
+    BarTooltip(page.routeTomTom, L.PROF_ROUTE_TOMTOM, L.PROF_ROUTE_TOMTOM_TT)
+    page.routeBuy = CreateButton(routeBar, L.PROF_BUY_ALL, 100, function()
+        local route = ns.ProfRoute.Get()
+        local items = {}
+        for _, trip in ipairs(route and route.trips or {}) do
+            for _, stop in ipairs(trip.stops) do
+                for _, errand in ipairs(stop.errands) do
+                    if errand.kind == "ah" then
+                        local ownedFn = ns.Prof.OwnedFor(errand.key)
+                        for _, item in ipairs(errand.items) do
+                            items[#items + 1] = { itemID = item.id, qty = max(1, math.ceil((item.need or item.n) - 0.001)),
+                                name = ns.Prof.ItemName(item.id), estimate = item.unit, need = true, ownedFn = ownedFn }
+                        end
+                    end
+                end
+            end
+        end
+        if #items == 0 then return end
+        ns.Buy.OpenItems(L.PROF_ROUTE_BUY_TITLE, items)
+    end)
+    page.routeBuy:SetHeight(22)
+    page.routeBuy:SetPoint("RIGHT", page.routeTomTom, "LEFT", -6, 0)
+    BarTooltip(page.routeBuy, L.PROF_BUY_ALL, L.PROF_ROUTE_BUY_TT)
+    page.routeRedo = CreateButton(routeBar, L.PROF_ROUTE_REDO, 110, function()
+        ns.ProfRoute.Invalidate()
+        UI.Refresh()
+    end)
+    page.routeRedo:SetHeight(22)
+    page.routeRedo:SetPoint("RIGHT", page.routeBuy, "LEFT", -6, 0)
+    BarTooltip(page.routeRedo, L.PROF_ROUTE_REDO, L.PROF_ROUTE_REDO_TT)
+    page.routeInfo = Text(routeBar, "Small")
+    page.routeInfo:SetPoint("LEFT", 12, 0)
+    page.routeInfo:SetPoint("RIGHT", page.routeRedo, "LEFT", -10, 0)
+    page.routeInfo:SetWordWrap(false)
+
+    local routeColumns = {
+        { title = L.PROF_ROUTE_COL_STOP, width = 220, text = function(row)
+            if row.kind == "trip" then
+                return ACCENT_HEX .. format(row.trip.now and L.PROF_ROUTE_TRIP_NOW or L.PROF_ROUTE_TRIP, row.trip.index) .. "|r"
+            elseif row.kind == "craft" then
+                return IconText("Interface\\Icons\\Trade_BlackSmithing", L.PROF_ROUTE_CRAFT)
+            elseif row.kind == "missing" then
+                return BAD_HEX .. L.PROF_ROUTE_NOWHERE .. "|r"
+            end
+            local icon = row.stop.site.kind == "city" and "Interface\\Icons\\INV_Misc_Coin_02" or "Interface\\Icons\\INV_Misc_Book_09"
+            return IconText(icon, row.stop.order .. ". " .. RouteUI.StopTitle(row.stop))
+        end, sub = function(row)
+            if row.kind == "trip" then
+                return format(L.PROF_ROUTE_TRIP_SUB, #row.trip.stops, ns.Route.FormatTime(row.trip.seconds))
+            elseif row.kind ~= "stop" then
+                return ""
+            end
+            local site = row.stop.site
+            return DIM_HEX .. (site.zone or "") .. (site.approx and ("  " .. L.PROF_ROUTE_APPROX) or "") .. "|r"
+        end },
+        { title = L.PROF_ROUTE_COL_TODO, width = 340, text = function(row)
+            if row.kind == "craft" then return RouteUI.CraftText(row.craft) end
+            if row.kind == "missing" then return RouteUI.ErrandText(row.errand) end
+            if row.kind == "trip" then return "" end
+            local parts = {}
+            for _, errand in ipairs(row.stop.errands) do parts[#parts + 1] = RouteUI.ErrandText(errand) end
+            return table.concat(parts, ";  ")
+        end, sub = function(row)
+            if row.kind == "craft" then return DIM_HEX .. (row.last and L.PROF_ROUTE_CRAFT_LAST or L.PROF_ROUTE_CRAFT_SUB) .. "|r" end
+            if row.kind == "missing" then return DIM_HEX .. L.PROF_ROUTE_NOWHERE_SUB .. "|r" end
+            if row.kind ~= "stop" then return "" end
+            local names = {}
+            for _, errand in ipairs(row.stop.errands) do
+                for _, item in ipairs(errand.items or {}) do
+                    if #names < 6 then names[#names + 1] = item.n .. " x " .. ns.Prof.ItemName(item.id) end
+                end
+            end
+            return DIM_HEX .. table.concat(names, ", ") .. "|r"
+        end },
+        { title = L.PROF_ROUTE_COL_TRAVEL, width = 134, text = function(row)
+            return row.kind == "stop" and (row.stop.leg and UI.LegText(row.stop) or L.PROF_ROUTE_HERE) or ""
+        end, sub = function(row)
+            return row.kind == "stop" and (DIM_HEX .. (UI.LegSummary(row.stop.leg) or "") .. "|r") or ""
+        end },
+        { title = L.PROF_COL_COST, width = 100, justify = "RIGHT", text = function(row)
+            if row.kind == "stop" then return row.stop.cost > 0 and ns.Money(row.stop.cost) or "" end
+            if row.kind == "trip" then return row.trip.cost > 0 and ns.Money(row.trip.cost) or "" end
+            return ""
+        end },
+    }
+    page.route = CreateList(page, routeColumns, PROF_LIST_HEIGHT - AIM_H, PROF_WIDTH, 42)
+    page.route:SetPoint("TOPLEFT", PROF_X, -(PROF_LIST_Y + AIM_H))
+    page.route:Hide()
+    page.route.onEnter = RouteUI.RowTooltip
+    page.route.onClick = function(row)
+        if row.kind ~= "stop" then return end
+        local site = row.stop.site
+        if site.mapID then ns.Map.PointTo(site.mapID, site.x, site.y, RouteUI.StopTitle(row.stop)) end
     end
+end
 
-    -- summary banner
-    local banner = CreateFrame("Frame", nil, page)
-    banner:SetPoint("TOPLEFT", PROF_X, -32)
-    banner:SetSize(PROF_WIDTH, 28)
-    local bannerBg = Rounded(banner, "BACKGROUND", { COLOR.accent[1], COLOR.accent[2], COLOR.accent[3], 0.06 })
-    bannerBg:SetAllPoints()
-    page.summary = Text(banner, "Body")
-    page.summary:SetPoint("LEFT", 12, 0)
-    page.summary:SetWidth(PROF_WIDTH - 24)
-
+--- The steps list of the professions page.
+function RouteUI.BuildSteps(page)
     -- steps
     local stepColumns = {
         { title = L.PROF_COL_RANGE, width = 96, text = function(step)
             if step.kind == "train" then return ACCENT_HEX .. "> " .. step.at .. "|r" end
+            if step.kind == "prep" then
+                return GOOD_HEX .. (step.start and L.PROF_PREP_START or ("> " .. step.from)) .. "|r"
+            end
             return format("%d  >  %d", step.from, step.to)
         end },
         { title = L.PROF_COL_RECIPE, width = 330,
@@ -2153,6 +2152,9 @@ local function BuildProfPage()
                 end
                 if step.kind == "tool" then
                     return IconText(ns.ItemIcon(step.item), ACCENT_HEX .. format(step.recipe and L.PROF_TOOL or L.PROF_TOOL_GET, step.name) .. "|r")
+                end
+                if step.kind == "prep" then
+                    return IconText(ns.ItemIcon(step.item), GOOD_HEX .. format(L.PROF_PREP, step.name) .. "|r")
                 end
                 local icon
                 if step.recipe.disenchant then icon = "Interface\\Icons\\INV_Enchant_Disenchant"
@@ -2167,6 +2169,7 @@ local function BuildProfPage()
                 if step.kind == "tool" then
                     return ToolText(step, true)
                 end
+                if step.kind == "prep" then return PrepText(step) end
                 if step.recipe.disenchant then
                     return Thresholds(step.recipe) .. "  " .. ConfidenceText(step.recipe) .. "   " .. DIM_HEX
                         .. format(L.PROF_DE_SUB, step.recipe.pool or 0) .. "|r"
@@ -2177,7 +2180,7 @@ local function BuildProfPage()
                 return Thresholds(step.recipe) .. "  " .. ConfidenceText(step.recipe)
             end },
         { title = L.PROF_COL_CRAFTS, width = 72, justify = "RIGHT", text = function(step)
-            return (step.kind == "craft" or step.kind == "tool") and ("x" .. step.crafts) or ""
+            return (step.kind == "craft" or step.kind == "tool" or step.kind == "prep") and ("x" .. step.crafts) or ""
         end },
         { title = L.PROF_COL_EACH, width = 100, justify = "RIGHT", text = function(step)
             return (step.kind == "craft" or step.kind == "tool") and ns.Money(step.each) or ""
@@ -2192,8 +2195,11 @@ local function BuildProfPage()
     page.steps = CreateList(page, stepColumns, PROF_LIST_HEIGHT - AIM_H, PROF_WIDTH, 42)
     page.steps:SetPoint("TOPLEFT", PROF_X, -(PROF_LIST_Y + AIM_H))
     page.steps.onEnter = ProfStepTooltip
-    page.steps.onClick = function(step) page.ShowDetails(step) end
+    page.steps.onClick = function(step) if step.kind ~= "prep" then page.ShowDetails(step) end end
+end
 
+--- The details panel of a step: defines page.ShowDetails.
+function RouteUI.BuildDetails(page)
     -- details of a step, opened by clicking it: what it needs besides materials, the NPCs to
     -- visit (waypoint, Wowhead link) and other recipes for the same skill points
     local DETAILS_W = PROF_WIDTH
@@ -2493,9 +2499,11 @@ local function BuildProfPage()
         page.options:Hide()
         details:Show()
     end
+end
 
-    -- shopping list
-    local shopColumns = {
+--- Columns of the shopping list.
+function RouteUI.ShopColumns()
+    return {
         { title = L.PROF_COL_ITEM, width = 266, sortKey = "name",
             text = function(entry)
                 local text = IconText(ns.ItemIcon(entry.id), entry.name)
@@ -2569,6 +2577,256 @@ local function BuildProfPage()
             ns.Buy.OpenItems(entry.name, { ShopBuyItem(entry, ShopOwnedFn()) })
         end },
     }
+end
+
+local function BuildProfPage()
+    local page = CreatePage("prof", false)
+
+    local sideTitle = Text(page, "Header")
+    sideTitle:SetPoint("TOPLEFT", PAD + 2, -4)
+    sideTitle:SetText(L.PROF_PICK)
+    page.profButtons = {}
+    for index, prof in ipairs(ns.Prof.LIST) do page.profButtons[index] = CreateProfButton(page, prof, index) end
+
+    -- options: a dropdown opened from a button next to the page title
+    local options = CreateFrame("Frame", nil, page)
+    options:SetSize(340, 208)
+    options:SetFrameStrata("DIALOG")
+    local optionsBg = Rounded(options, "BACKGROUND", { 0.075, 0.082, 0.100, 0.99 })
+    optionsBg:SetAllPoints()
+    AddBorder(options, { 1, 1, 1, 0.12 })
+    AddShadow(options)
+    options:Hide()
+    -- a click anywhere else in the window closes it
+    local catcher = CreateFrame("Button", nil, page)
+    catcher:SetAllPoints(frame)
+    catcher:SetFrameStrata("DIALOG")
+    catcher:SetFrameLevel(max(1, options:GetFrameLevel() - 1))
+    catcher:SetScript("OnClick", function() options:Hide() end)
+    catcher:Hide()
+    options:SetScript("OnShow", function() catcher:Show() end)
+    options:SetScript("OnHide", function() catcher:Hide() end)
+    local optionsButton = CreateButton(frame, L.SET_OPTIONS, 100, function()
+        if options:IsShown() then options:Hide() else options:Show() end
+    end)
+    optionsButton.label:ClearAllPoints()
+    optionsButton.label:SetPoint("LEFT", 12, 0)
+    optionsButton.arrow = Shape(optionsButton, "chevron", "ARTWORK", COLOR.dim)
+    optionsButton.arrow:SetSize(10, 10)
+    optionsButton.arrow:SetTexCoord(0, 1, 1, 0) -- pointing down
+    optionsButton.arrow:SetPoint("RIGHT", -10, 0)
+    optionsButton:SetWidth((optionsButton.label:GetStringWidth() or 60) + 44)
+    optionsButton:SetPoint("LEFT", frame.pageTitle, "RIGHT", 16, 0)
+    optionsButton:Hide()
+    options:SetPoint("TOPLEFT", optionsButton, "BOTTOMLEFT", 0, -4)
+    page:HookScript("OnShow", function() optionsButton:Show() end)
+    page:HookScript("OnHide", function()
+        optionsButton:Hide()
+        options:Hide()
+    end)
+    page.options, page.optionsButton = options, optionsButton
+    page.vendor = CreateCheck(options, L.PROF_OPT_VENDOR,
+        function() return ns.db.profVendor end,
+        function(value) ns.db.profVendor = value; UI.Refresh() end)
+    page.vendor:SetPoint("TOPLEFT", options, "TOPLEFT", 14, -14)
+    page.drop = CreateCheck(options, L.PROF_OPT_DROP,
+        function() return ns.db.profDrop end,
+        function(value) ns.db.profDrop = value; UI.Refresh() end)
+    page.drop:SetPoint("TOPLEFT", options, "TOPLEFT", 14, -38)
+    -- Enchanting: buy cheap green and blue gear and disenchant it for skill and materials
+    page.disenchant = CreateCheck(options, L.PROF_OPT_DE,
+        function() return ns.db.profDisenchant end,
+        function(value) ns.db.profDisenchant = value; UI.Refresh() end)
+    page.disenchant:SetPoint("TOPLEFT", options, "TOPLEFT", 14, -62)
+    -- recipes that can only be crafted once every day or few days (Mooncloth, transmutes)
+    page.cooldown = CreateCheck(options, L.PROF_OPT_COOLDOWN,
+        function() return ns.db.profCooldown end,
+        function(value) ns.db.profCooldown = value; UI.Refresh() end)
+    page.cooldown:SetPoint("TOPLEFT", options, "TOPLEFT", 14, -86)
+    page.cooldown:HookScript("OnEnter", function(self)
+        if not GameTooltip then return end
+        GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+        GameTooltip:AddLine(L.PROF_OPT_COOLDOWN, 1, 1, 1)
+        GameTooltip:AddLine(L.PROF_OPT_COOLDOWN_TT, COLOR.dim[1], COLOR.dim[2], COLOR.dim[3], true)
+        GameTooltip:Show()
+    end)
+    page.cooldown:HookScript("OnLeave", function() if GameTooltip then GameTooltip:Hide() end end)
+
+    local function SwitchTooltip(switch, title, body)
+        switch:SetScript("OnEnter", function(self)
+            if not GameTooltip then return end
+            GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+            GameTooltip:AddLine(title, 1, 1, 1)
+            GameTooltip:AddLine(body, COLOR.dim[1], COLOR.dim[2], COLOR.dim[3], true)
+            GameTooltip:Show()
+        end)
+        switch:SetScript("OnLeave", function() if GameTooltip then GameTooltip:Hide() end end)
+    end
+    -- what the plan minimises: materials, or materials minus what the crafts sell for
+    page.profit = CreateSwitch(options,
+        function() return ns.db.profProfit and L.PROF_MODE_PROFIT or L.PROF_MODE_COST end,
+        function() return ns.db.profProfit end,
+        function(value) ns.db.profProfit = value; UI.Refresh() end)
+    page.profit:SetPoint("TOPLEFT", options, "TOPLEFT", 14, -114)
+    SwitchTooltip(page.profit, L.PROF_MODE_TITLE, L.PROF_MODE_TT)
+    -- cost - sale mode: the most gold the plan may ask for (empty = no limit)
+    local budgetLabel = Text(options, "Small")
+    budgetLabel:SetPoint("TOPLEFT", options, "TOPLEFT", 18, -148)
+    budgetLabel:SetText(L.PROF_BUDGET)
+    local budget = CreateFrame("EditBox", nil, options)
+    budget:SetSize(70, 22)
+    budget:SetPoint("LEFT", budgetLabel, "RIGHT", 8, 0)
+    budget:SetAutoFocus(false)
+    budget:SetNumeric(true)
+    budget:SetMaxLetters(7)
+    budget:SetFontObject("ChatFontNormal")
+    budget:SetJustifyH("CENTER")
+    local budgetBg = Rounded(budget, "BACKGROUND", COLOR.panel, 0, true)
+    budgetBg:SetAllPoints()
+    AddBorder(budget, { 1, 1, 1, 0.14 }, true)
+    local budgetUnit = Text(options, "Small")
+    budgetUnit:SetPoint("LEFT", budget, "RIGHT", 6, 0)
+    budgetUnit:SetText(L.PROF_BUDGET_UNIT)
+    local function BudgetText() return ns.db.profBudget and tostring(ns.db.profBudget) or "" end
+    local function CommitBudget(self)
+        local value = tonumber(self:GetText())
+        ns.db.profBudget = value and value > 0 and value or nil
+        self:SetText(BudgetText())
+        self:ClearFocus()
+        UI.Refresh()
+    end
+    budget:SetScript("OnEnterPressed", CommitBudget)
+    budget:SetScript("OnEditFocusLost", function(self)
+        if (tonumber(self:GetText()) or 0) ~= (ns.db.profBudget or 0) then CommitBudget(self) end
+    end)
+    budget:SetScript("OnEscapePressed", function(self)
+        self:SetText(BudgetText())
+        self:ClearFocus()
+    end)
+    budget:SetScript("OnEnter", function(self)
+        if not GameTooltip then return end
+        GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+        GameTooltip:AddLine(L.PROF_BUDGET, 1, 1, 1)
+        GameTooltip:AddLine(L.PROF_BUDGET_TT, COLOR.dim[1], COLOR.dim[2], COLOR.dim[3], true)
+        GameTooltip:Show()
+    end)
+    budget:SetScript("OnLeave", function() if GameTooltip then GameTooltip:Hide() end end)
+    function budget:Sync()
+        if not self:HasFocus() then self:SetText(BudgetText()) end
+        local alpha = ns.db.profProfit and 1 or 0.4
+        self:SetAlpha(alpha)
+        budgetLabel:SetAlpha(alpha)
+        budgetUnit:SetAlpha(alpha)
+    end
+    page.budget = budget
+    -- keep the recipes of the plan shown now, whatever prices and bags do next
+    page.lock = CreateSwitch(options,
+        function() return ns.db.profLock and L.PROF_LOCK_ON or L.PROF_LOCK_OFF end,
+        function() return ns.db.profLock end,
+        function(value)
+            ns.db.profLock = value
+            wipe(ns.char.profLocks)
+            if value and profPlan and page.lockSig then
+                ns.char.profLocks[profPlan.key] = { sig = page.lockSig, steps = ns.Prof.LockOf(profPlan) }
+            end
+            UI.Refresh()
+        end)
+    page.lock:SetPoint("TOPLEFT", options, "TOPLEFT", 14, -174)
+    SwitchTooltip(page.lock, L.PROF_LOCK_TITLE, L.PROF_LOCK_TT)
+
+    -- top row: character switch, start, target and view
+    page.character = CreateSwitch(page, L.PROF_CHARACTER,
+        function() return ns.db.profCharacter end,
+        function(value) ns.db.profCharacter = value; UI.Refresh() end)
+    page.character:SetPoint("TOPLEFT", PROF_X, 0)
+    page.character:SetScript("OnEnter", function(self)
+        if not GameTooltip then return end
+        GameTooltip:SetOwner(self, "ANCHOR_BOTTOMRIGHT")
+        GameTooltip:AddLine(L.PROF_CHARACTER, 1, 1, 1)
+        GameTooltip:AddLine(L.PROF_CHARACTER_TT, COLOR.dim[1], COLOR.dim[2], COLOR.dim[3], true)
+        GameTooltip:Show()
+    end)
+    page.character:SetScript("OnLeave", function() if GameTooltip then GameTooltip:Hide() end end)
+
+    local fromLabel = Text(page, "Small")
+    fromLabel:SetPoint("LEFT", page.character, "RIGHT", 20, 0)
+    fromLabel:SetText(L.PROF_FROM)
+    local box = CreateFrame("EditBox", nil, page)
+    box:SetSize(52, 24)
+    box:SetPoint("LEFT", fromLabel, "RIGHT", 8, 0)
+    box:SetAutoFocus(false)
+    box:SetNumeric(true)
+    box:SetMaxLetters(3)
+    box:SetFontObject("ChatFontNormal")
+    box:SetJustifyH("CENTER")
+    local boxBg = Rounded(box, "BACKGROUND", COLOR.panel, 0, true)
+    boxBg:SetAllPoints()
+    AddBorder(box, { 1, 1, 1, 0.14 }, true)
+    local function CommitFrom(self)
+        local value = tonumber(self:GetText())
+        profFrom[ns.db.profKey] = value and max(1, min(299, value)) or nil
+        self:ClearFocus()
+        UI.Refresh()
+    end
+    box:SetScript("OnEnterPressed", CommitFrom)
+    box:SetScript("OnEditFocusLost", function(self)
+        if tonumber(self:GetText()) ~= page.fromValue then CommitFrom(self) end
+    end)
+    box:SetScript("OnEscapePressed", function(self)
+        self:SetText(tostring(page.fromValue or 1))
+        self:ClearFocus()
+    end)
+    page.fromBox = box
+    local toLabel = Text(page, "Small")
+    toLabel:SetPoint("LEFT", box, "RIGHT", 20, 0)
+    toLabel:SetText(L.PROF_TO)
+    page.targetChips = {}
+    local previous = toLabel
+    for _, target in ipairs(ns.Prof.TARGETS) do
+        local chip = CreateChip(page, tostring(target), function()
+            profTo[ns.db.profKey] = target
+            UI.Refresh()
+        end)
+        chip:SetWidth(50)
+        chip.target = target
+        chip:SetPoint("LEFT", previous, "RIGHT", previous == toLabel and 8 or 4, 0)
+        page.targetChips[#page.targetChips + 1] = chip
+        previous = chip
+    end
+
+    page.viewChips = {}
+    local viewPrevious
+    local viewLabels = { steps = L.PROF_VIEW_STEPS, shop = L.PROF_VIEW_SHOP, route = L.PROF_VIEW_ROUTE }
+    for _, view in ipairs({ "route", "shop", "steps" }) do
+        local chip = CreateChip(page, viewLabels[view], function()
+            profView = view
+            UI.Refresh()
+        end)
+        chip.view = view
+        if viewPrevious then
+            chip:SetPoint("RIGHT", viewPrevious, "LEFT", -4, 0)
+        else
+            chip:SetPoint("TOPRIGHT", -PAD, 0)
+        end
+        page.viewChips[#page.viewChips + 1] = chip
+        viewPrevious = chip
+    end
+
+    -- summary banner
+    local banner = CreateFrame("Frame", nil, page)
+    banner:SetPoint("TOPLEFT", PROF_X, -32)
+    banner:SetSize(PROF_WIDTH, 28)
+    local bannerBg = Rounded(banner, "BACKGROUND", { COLOR.accent[1], COLOR.accent[2], COLOR.accent[3], 0.06 })
+    bannerBg:SetAllPoints()
+    page.summary = Text(banner, "Body")
+    page.summary:SetPoint("LEFT", 12, 0)
+    page.summary:SetWidth(PROF_WIDTH - 24)
+
+    RouteUI.BuildSteps(page)
+    RouteUI.BuildDetails(page)
+
+    -- shopping list
+    local shopColumns = RouteUI.ShopColumns()
     -- toolbar shared by both views: the skill the plan aims for (slider, typed number, -/+)
     local aim = CreateFrame("Frame", nil, page)
     aim:SetPoint("TOPLEFT", PROF_X, -PROF_LIST_Y)
@@ -2702,6 +2960,8 @@ local function BuildProfPage()
     page.shop.sortKey, page.shop.sortAscending = "cost", false
     page.shop.onEnter = ShopTooltip
 
+    RouteUI.Build(page)
+
     page.note = Text(page, "Small")
     page.note:SetPoint("TOPLEFT", PROF_X + 2, -(PROF_LIST_Y + PROF_LIST_HEIGHT + 7))
     page.note:SetWidth(PROF_WIDTH)
@@ -2710,6 +2970,171 @@ local function BuildProfPage()
     page.note2:SetPoint("TOPLEFT", page.note, "BOTTOMLEFT", 0, -4)
     page.note2:SetWidth(PROF_WIDTH)
     page.note2:SetText(L.PROF_NOTE)
+end
+
+--- Start and target the page uses for a profession: from, to, capped, levelCap, nextRank.
+-- With the character switch on, the target stops at what its level lets it train.
+local function ProfRange(key, character)
+    local Prof = ns.Prof
+    local rank = Prof.GetSkill(Prof.BY_KEY[key])
+    local from
+    if character then
+        from = rank or 1 -- the character's real skill
+    else
+        from = profFrom[key] or rank or 1
+    end
+    from = max(1, min(299, from))
+    local level = UnitLevel and UnitLevel("player") or 60
+    local levelCap, nextRank = Prof.LevelCap(level)
+    local to = profTo[key]
+    if not to or to <= from then
+        to = 300
+        for _, target in ipairs(Prof.TARGETS) do
+            if target > from then
+                to = target
+                break
+            end
+        end
+    end
+    local capped = false
+    if character and to > levelCap then
+        to, capped = levelCap, true
+    end
+    return from, to, capped, levelCap, nextRank
+end
+
+--- The plan the page shows for a profession, kept or locked the way the page keeps it.
+-- owned: what the character can count (Prof.OwnedFor), nil without the character switch.
+-- Returns plan, picks, sig.
+local function ProfPlanFor(key, from, to, character, owned)
+    local Prof = ns.Prof
+    local _, maxRank = Prof.GetSkill(Prof.BY_KEY[key])
+    local options = { vendor = ns.db.profVendor, drop = ns.db.profDrop,
+        avoidTools = AvoidSet(key),
+        owned = owned, maxRank = character and maxRank or nil,
+        profit = ns.db.profProfit, disenchant = ns.db.profDisenchant, cooldown = ns.db.profCooldown,
+        budget = ns.db.profProfit and ns.db.profBudget and ns.db.profBudget * 10000 or nil }
+    -- recipes the player picked for some points (details panel, "Use")
+    local picks = ns.char.profPrefer[key]
+    if picks and #picks == 0 then picks, ns.char.profPrefer[key] = nil, nil end
+    options.prefer = picks
+    local pickSig = {}
+    for _, pick in ipairs(picks or {}) do pickSig[#pickSig + 1] = pick.r .. "@" .. pick.a .. "-" .. pick.b end
+    -- a lock holds while the settings it was made with stay the same; the start only
+    -- counts without the character switch (with it, the start is the skill reached so far)
+    local sig = table.concat({ to, ns.db.profProfit and 1 or 0, ns.db.profVendor and 1 or 0,
+        ns.db.profDrop and 1 or 0, character and "char" or from, ns.db.profDisenchant and 1 or 0,
+        ns.db.profProfit and ns.db.profBudget or 0, ns.db.profCooldown and 1 or 0,
+        table.concat(pickSig, ","), AvoidSig(key) }, ":")
+    local plan
+    local locked = false
+    if ns.db.profLock then
+        local saved = ns.char.profLocks[key]
+        if saved and saved.sig == sig then
+            options.lock = saved.steps
+            plan = Prof.Plan(key, from, to, options)
+            options.lock = nil
+            locked = plan and true or false
+        end
+    end
+    if not plan then
+        -- without the lock, the plan shown last time is still kept unless a clearly cheaper one appears
+        local last = ns.char.profLast[key]
+        if last and last.sig == sig then options.previous = last.steps end
+        plan = Prof.Plan(key, from, to, options)
+        options.previous = nil
+        if ns.db.profLock then ns.char.profLocks[key] = { sig = sig, steps = Prof.LockOf(plan) } end
+        locked = ns.db.profLock and true or false
+    end
+    ns.char.profLast[key] = { sig = sig, steps = Prof.LockOf(plan) }
+    plan.locked = locked
+    local running = 0
+    for _, step in ipairs(plan.steps) do
+        if step.kind == "craft" or step.kind == "tool" then
+            running = running + step.cost
+            step.running = running
+        end
+    end
+    return plan, picks, sig
+end
+
+--- Every profession the character is levelling, planned the way its own page plans it,
+-- plus a signature that changes when a skill, a target or an option does.
+function RouteUI.Entries()
+    local Prof = ns.Prof
+    local entries, sig = {}, { ns.db.profVendor and 1 or 0, ns.db.profDrop and 1 or 0, ns.db.profProfit and 1 or 0,
+        ns.db.profCooldown and 1 or 0, ns.db.profDisenchant and 1 or 0 }
+    local lists = Prof.ActiveLists()
+    for _, prof in ipairs(Prof.LIST) do
+        local rank = Prof.GetSkill(prof)
+        if rank then
+            local from, to, _, levelCap = ProfRange(prof.key, true)
+            sig[#sig + 1] = prof.key .. from .. ">" .. to .. AvoidSig(prof.key)
+            if from < 300 and from < levelCap and to > from then
+                entries[#entries + 1] = { key = prof.key, from = from, to = to, lists = lists }
+            end
+        end
+    end
+    return entries, table.concat(sig, ":")
+end
+
+--- The route view: builds the route when it is missing or out of date, then fills the list.
+function RouteUI.Refresh(page)
+    if not ns.db.profCharacter then
+        page.route:SetData({}, L.PROF_ROUTE_NEED_CHAR)
+        page.routeInfo:SetText("")
+        page.summary:SetText(ACCENT_HEX .. L.PROF_ROUTE_NEED_CHAR .. "|r")
+        return
+    end
+    local entries, sig = RouteUI.Entries()
+    local route = ns.ProfRoute.Get()
+    if not route or route.sig ~= sig then
+        local planned = {}
+        for _, entry in ipairs(entries) do
+            local owned = ns.Prof.OwnedFor(entry.key, entry.lists)
+            local plan = ProfPlanFor(entry.key, entry.from, entry.to, true, owned)
+            if plan and #plan.steps > 0 then
+                planned[#planned + 1] = { key = entry.key, from = entry.from, to = plan.blockedAt or entry.to, plan = plan }
+            end
+        end
+        if #planned == 0 then
+            ns.ProfRoute.Invalidate()
+            page.route:SetData({}, L.PROF_ROUTE_NONE)
+            page.routeInfo:SetText("")
+            page.summary:SetText(DIM_HEX .. L.PROF_ROUTE_NONE .. "|r")
+            return
+        end
+        local ok, built = pcall(ns.ProfRoute.Compute, planned)
+        if not ok then
+            ns.ProfRoute.Invalidate()
+            page.route:SetData({}, BAD_HEX .. tostring(built) .. "|r")
+            page.routeInfo:SetText("")
+            return
+        end
+        route = built
+        route.sig = sig
+    end
+    local rows = {}
+    for _, trip in ipairs(route.trips) do
+        if #trip.craft > 0 then rows[#rows + 1] = { kind = "craft", craft = trip.craft } end
+        rows[#rows + 1] = { kind = "trip", trip = trip }
+        for _, stop in ipairs(trip.stops) do rows[#rows + 1] = { kind = "stop", stop = stop, trip = trip } end
+        for _, errand in ipairs(trip.missing) do rows[#rows + 1] = { kind = "missing", errand = errand } end
+    end
+    local finish = {}
+    for _, step in ipairs(route.finish) do
+        if (step.from or 0) < step.to then finish[#finish + 1] = step end
+    end
+    if #finish > 0 then rows[#rows + 1] = { kind = "craft", craft = finish, last = true } end
+    page.route:SetData(rows, L.PROF_ROUTE_NOTHING)
+
+    local names = {}
+    for _, entry in ipairs(route.professions) do
+        names[#names + 1] = format("%s %d > %d", RouteUI.ProfLabel(entry.key), entry.from, entry.to)
+    end
+    page.summary:SetText(format(L.PROF_ROUTE_SUMMARY, #route.professions, table.concat(names, ",  ")))
+    page.routeInfo:SetText(format(L.PROF_ROUTE_INFO, #route.trips, route.stops, ns.Route.FormatTime(route.seconds),
+        ns.Money(route.cost), route.flightCount or 0))
 end
 
 local function RefreshProf()
@@ -2747,37 +3172,13 @@ local function RefreshProf()
 
     local character = ns.db.profCharacter
     page.character:Sync()
-    local rank = Prof.GetSkill(Prof.BY_KEY[key])
-    local from
-    if character then
-        from = rank or 1 -- the character's real skill
-    else
-        from = profFrom[key] or rank or 1
-    end
-    from = max(1, min(299, from))
+    local from, to, capped, levelCap, nextRank = ProfRange(key, character)
     page.fromValue = from
     if not page.fromBox:HasFocus() then page.fromBox:SetText(tostring(from)) end
     page.fromBox:EnableMouse(not character)
     page.fromBox:SetAlpha(character and 0.5 or 1)
     if character and page.fromBox:HasFocus() then page.fromBox:ClearFocus() end
 
-    -- with the character switch on, the target stops at what its level lets it train
-    local level = UnitLevel and UnitLevel("player") or 60
-    local levelCap, nextRank = Prof.LevelCap(level)
-    local to = profTo[key]
-    if not to or to <= from then
-        to = 300
-        for _, target in ipairs(Prof.TARGETS) do
-            if target > from then
-                to = target
-                break
-            end
-        end
-    end
-    local capped = false
-    if character and to > levelCap then
-        to, capped = levelCap, true
-    end
     for _, chip in ipairs(page.targetChips) do
         chip:SetActive(chip.target == to)
         local usable = chip.target > from and (not character or chip.target <= levelCap)
@@ -2805,57 +3206,12 @@ local function RefreshProf()
         page.steps:SetData({}, text)
         page.shop:SetData({}, text)
     else
-        local _, maxRank = Prof.GetSkill(Prof.BY_KEY[key])
         -- with the character switch: bags and mail, minus what the professions above this one keep
         local owned
         if character then owned, profSetAside = Prof.OwnedFor(key) else profSetAside = nil end
-        local options = { vendor = ns.db.profVendor, drop = ns.db.profDrop,
-            avoidTools = AvoidSet(key),
-            owned = owned, maxRank = character and maxRank or nil,
-            profit = ns.db.profProfit, disenchant = ns.db.profDisenchant, cooldown = ns.db.profCooldown,
-            budget = ns.db.profProfit and ns.db.profBudget and ns.db.profBudget * 10000 or nil }
-        -- recipes the player picked for some points (details panel, "Use")
-        local picks = ns.char.profPrefer[key]
-        if picks and #picks == 0 then picks, ns.char.profPrefer[key] = nil, nil end
-        options.prefer = picks
-        local pickSig = {}
-        for _, pick in ipairs(picks or {}) do pickSig[#pickSig + 1] = pick.r .. "@" .. pick.a .. "-" .. pick.b end
-        -- a lock holds while the settings it was made with stay the same; the start only
-        -- counts without the character switch (with it, the start is the skill reached so far)
-        local sig = table.concat({ to, ns.db.profProfit and 1 or 0, ns.db.profVendor and 1 or 0,
-            ns.db.profDrop and 1 or 0, character and "char" or from, ns.db.profDisenchant and 1 or 0,
-            ns.db.profProfit and ns.db.profBudget or 0, ns.db.profCooldown and 1 or 0,
-            table.concat(pickSig, ","), AvoidSig(key) }, ":")
+        local picks, sig
+        profPlan, picks, sig = ProfPlanFor(key, from, to, character, owned)
         page.lockSig = sig
-        profPlan = nil
-        local locked = false
-        if ns.db.profLock then
-            local saved = ns.char.profLocks[key]
-            if saved and saved.sig == sig then
-                options.lock = saved.steps
-                profPlan = Prof.Plan(key, from, to, options)
-                options.lock = nil
-                locked = profPlan and true or false
-            end
-        end
-        if not profPlan then
-            -- without the lock, the plan shown last time is still kept unless a clearly cheaper one appears
-            local last = ns.char.profLast[key]
-            if last and last.sig == sig then options.previous = last.steps end
-            profPlan = Prof.Plan(key, from, to, options)
-            options.previous = nil
-            if ns.db.profLock then ns.char.profLocks[key] = { sig = sig, steps = Prof.LockOf(profPlan) } end
-            locked = ns.db.profLock and true or false
-        end
-        ns.char.profLast[key] = { sig = sig, steps = Prof.LockOf(profPlan) }
-        profPlan.locked = locked
-        local running = 0
-        for _, step in ipairs(profPlan.steps) do
-            if step.kind == "craft" or step.kind == "tool" then
-                running = running + step.cost
-                step.running = running
-            end
-        end
         local text
         if #profPlan.steps == 0 then
             text = DIM_HEX .. (ns.HasPrices() and format(L.PROF_BLOCKED, from) or L.NO_PRICES) .. "|r"
@@ -2961,15 +3317,15 @@ local function RefreshProf()
     end
     page.note:SetText(ACCENT_HEX .. gameLine .. "|r")
 
-    if profView == "steps" then
-        page.steps:Show()
-        page.shop:Hide()
-    else
-        page.steps:Hide()
-        page.shop:Show()
-    end
+    local routing = profView == "route"
+    page.steps:SetShown(profView == "steps")
+    page.shop:SetShown(profView == "shop")
+    page.route:SetShown(routing)
+    page.routeBar:SetShown(routing)
+    page.aim:SetShown(not routing)
+    if routing then RouteUI.Refresh(page) end
     -- "Buy all" sits at the right of the toolbar on the shopping view only
-    local shopping = profView ~= "steps"
+    local shopping = profView == "shop"
     page.buyAll:SetShown(shopping)
     local canBuy = shopping and #ShopBuyable() > 0
     page.buyAll:SetEnabled(canBuy)
@@ -3312,12 +3668,12 @@ local function BuildMarketPage()
     page.empty = empty
 end
 
-local function RefreshMarket()
+--- The line under the search box: how far the name index has got (also on light refreshes).
+function UI.MarketIndexNote()
     local page = pages.market
-    local Market = ns.Market
-
-    local progress = Market.IndexProgress()
-    local walk = Market.DiscoverState()
+    if not page then return end
+    local progress = ns.Market.IndexProgress()
+    local walk = ns.Market.DiscoverState()
     if walk.running then
         page.indexNote:SetText(format(L.MARKET_DISCOVERING, walk.found or 0))
     elseif progress and progress < 1 then
@@ -3325,6 +3681,13 @@ local function RefreshMarket()
     else
         page.indexNote:SetText(L.MARKET_SEARCH_TIP)
     end
+end
+
+local function RefreshMarket()
+    local page = pages.market
+    local Market = ns.Market
+
+    UI.MarketIndexNote()
 
     local tracked = Market.Tracked()
     for _, entry in ipairs(tracked) do
@@ -4681,9 +5044,35 @@ local function UpdateScanButton()
     button:Show()
 end
 
-function UI.Refresh()
+--- Redraws the visible lists only, for item names that just arrived: a row still showing
+-- "item:ID" gets its name now. Nothing is planned or priced again.
+local function Redraw()
+    for _, list in ipairs(UI.lists or {}) do
+        if list:IsVisible() then
+            for _, item in ipairs(list.data) do
+                if type(item) == "table" and type(item.name) == "string" and item.name:find("^item:") then
+                    if item.recipe and ns.Prof then
+                        item.name = ns.Prof.RecipeName(item.recipe)
+                    elseif type(item.id) == "number" then
+                        item.name = ns.ItemName(item.id)
+                    end
+                end
+            end
+            list:Update()
+        end
+    end
+end
+
+--- True on the pages that depend on the quest log (the writs of the Commerce section).
+function UI.UsesQuests()
+    return PAGE_SECTION[currentTab] == "aca"
+end
+
+--- Refreshes the window. light: only redraw what is shown (item names arrived, or the quest log
+-- changed on a page that does not use it), instead of planning and pricing everything again.
+function UI.Refresh(light)
     if not frame or not frame:IsShown() then return end
-    ns.WipePrices()
+    if not light then ns.WipePrices() end
 
     -- where prices come from: the add-on's own scans of each house, and TSM as a backup
     local Scan = ns.Scan
@@ -4705,9 +5094,17 @@ function UI.Refresh()
     if PAGE_SECTION[currentTab] == "aca" then
         frame.pageSubtitle:SetText(ns.FactionName() .. "  ·  " .. (ns.Text("PAGE_" .. currentTab:upper() .. "_SUB") or ""))
     end
+    if light then
+        if currentTab == "market" then UI.MarketIndexNote() end
+        Redraw()
+        ns.Buy.Refresh()
+        return
+    end
 
-    local routeRows, totals = ns.AnalyzeRoute()
-    if totals.count > 0 and PAGE_SECTION[currentTab] == "aca" then
+    -- the writ selection only matters on the Commerce pages
+    local routeRows, totals
+    if PAGE_SECTION[currentTab] == "aca" then routeRows, totals = ns.AnalyzeRoute() end
+    if totals and totals.count > 0 then
         local cost = ns.Money(totals.cost)
         if not totals.complete then cost = cost .. DIM_HEX .. "+|r" end
         frame.selection:SetText(format(L.SEL_SUMMARY, totals.count, cost, totals.rep))

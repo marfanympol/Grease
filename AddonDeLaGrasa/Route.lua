@@ -370,12 +370,9 @@ local current
 -- Result: { stops = { { spot, order, leg, continent, cx, cy }, ... }, start, seconds,
 --           flightCount, flights, ports, byWrit = { [writID] = stop } }
 function Route.Compute()
-    local flights, flightCount = Route.GetFlights()
-    local result = { stops = {}, byWrit = {}, seconds = 0, flights = flights, flightCount = flightCount, ports = {} }
-
-    local ports, links = UsablePorts()
-    local network = BuildNetwork(flights, ports, links)
-    result.ports = ports
+    local network = Route.Network()
+    local result = { stops = {}, byWrit = {}, seconds = 0, flights = network.flights, flightCount = network.flightCount,
+        ports = network.ports }
 
     -- the camp where crates are handed in, shown on the map
     local faction = UnitFactionGroup and UnitFactionGroup("player")
@@ -468,3 +465,406 @@ function Route.FormatTime(seconds)
     end
     return minutes .. " min"
 end
+
+------------------------------------------------------------------------
+-- Travel helpers for other planners (the professions route)
+------------------------------------------------------------------------
+--- A point on a zone map (x, y 0-1), with its continent position for the map; nil when unknown.
+function Route.Point(mapID, x, y)
+    local point = NewPoint(mapID, x, y)
+    if not point then return nil end
+    point.continent = ns.Map.ContinentOf(mapID)
+    if point.continent then
+        point.cx, point.cy = ns.Map.Translate({ mapID = mapID, x = x, y = y }, point.continent)
+    end
+    return point
+end
+
+Route.PlayerPoint = PlayerPoint
+
+--- The travel network of the character: discovered flight points, boats and zeppelins.
+-- Working out the fastest way between every pair of hubs is the costly part, so the network is
+-- kept until the faction or the discovered flight points change.
+local networkCache
+function Route.Network()
+    local flights, flightCount = Route.GetFlights()
+    local parts = { UnitFactionGroup and UnitFactionGroup("player") or "?" }
+    for continentID, nodes in pairs(flights) do
+        for _, node in ipairs(nodes) do parts[#parts + 1] = continentID .. ":" .. (node.nodeID or node.name or "?") end
+    end
+    table.sort(parts)
+    local sig = table.concat(parts, ",")
+    if networkCache and networkCache.sig == sig then return networkCache end
+    local ports, links = UsablePorts()
+    local network = BuildNetwork(flights, ports, links)
+    network.flightCount, network.flights, network.ports, network.sig = flightCount, flights, ports, sig
+    networkCache = network
+    return network
+end
+
+--- Fastest way from one point to another: { mode, seconds, segments, ... } (see Leg).
+function Route.Leg(from, to, network)
+    return Leg(from, to, network)
+end
+
+--- Best visiting order of `count` points; cost[i][j] for i = 0 (the start) .. count.
+function Route.Order(count, cost)
+    if count == 0 then return {} end
+    return count <= EXACT_LIMIT and ExactOrder(count, cost) or HeuristicOrder(count, cost)
+end
+
+------------------------------------------------------------------------
+-- Professions route: every errand of the professions being levelled, one trip at a time
+------------------------------------------------------------------------
+-- Errands: materials on the Auction House, materials from a trade supplies vendor, recipes
+-- from a vendor, and the trainer (ranks and recipes). Purchases all go in the first trip;
+-- a trainer visit can only happen once the skill reaches what it teaches, so the levelling is
+-- cut into trips: craft until some profession needs its trainer, travel, craft on.
+-- Each errand can be done at several places (any trainer of the right rank, any capital);
+-- the places are picked and ordered together, from where the character stands.
+local ProfRoute = {}
+ns.ProfRoute = ProfRoute
+
+-- Auction House of each capital (zone map 0-100). Positions are approximate (the city, not
+-- the auctioneer); a trade supplies vendor is always close by.
+local CAPITALS = {
+    Alliance = {
+        { name = "Stormwind City", areaID = 1519, x = 61.0, y = 70.5 },
+        { name = "Ironforge", areaID = 1537, x = 24.5, y = 74.5 },
+        { name = "Darnassus", areaID = 1657, x = 56.2, y = 53.4 },
+    },
+    Horde = {
+        { name = "Orgrimmar", areaID = 1637, x = 54.4, y = 64.6 },
+        { name = "Undercity", areaID = 1497, x = 64.3, y = 48.6 },
+        { name = "Thunder Bluff", areaID = 1638, x = 40.2, y = 51.4 },
+    },
+}
+
+local routeCache
+
+local function SitePoint(site)
+    if site.point == nil then
+        site.point = false
+        local mapID = ns.Map.MapForArea(site.areaID, site.zone)
+        if mapID then
+            site.mapID = mapID
+            site.point = Route.Point(mapID, site.x, site.y) or false
+        end
+    end
+    return site.point or nil
+end
+
+--- The errands of one profession's plan: { kind, key, lo, hi, cap, items, ranks, recipes, cost, sites }.
+-- lo / hi: the skill from which / by which the errand must be done (purchases: any time).
+local function Errands(entry)
+    local key, plan, list = entry.key, entry.plan, {}
+    local ah = { kind = "ah", key = key, items = {}, cost = 0 }
+    local supplies = { kind = "supplies", key = key, items = {}, cost = 0 }
+    local vendorRecipes = {}
+    local function Item(errand, id, count, cost, need, unit)
+        errand.items[#errand.items + 1] = { id = id, n = count, cost = cost, need = need, unit = unit }
+        errand.cost = errand.cost + (cost or 0)
+    end
+    for _, row in ipairs(plan.shopping or {}) do
+        if row.kind ~= "craft" and not row.crossed and (row.toBuy or 0) > 0 then
+            local count = math.ceil(row.toBuy - 0.001)
+            if row.kind == "recipe" and row.how == "vendor" then
+                vendorRecipes[#vendorRecipes + 1] = { recipe = row.recipe, id = row.id, cost = row.cost }
+            elseif row.how == "vendor" then
+                Item(supplies, row.id, count, row.cost, row.quantity, row.unit)
+            else
+                Item(ah, row.id, count, row.cost, row.quantity, row.unit) -- the Auction House, also for what has no price yet
+            end
+        end
+    end
+    local trainer = {}
+    for _, step in ipairs(plan.steps or {}) do
+        if step.kind == "tool" and not step.recipe and step.buyHow then
+            Item(step.buyHow == "vendor" and supplies or ah, step.item, 1, step.each)
+        elseif step.kind == "train" then
+            trainer[#trainer + 1] = { lo = step.rank.skill or 1, hi = step.at, cap = step.rank.cap,
+                rank = step.rank }
+        end
+        local recipe = step.recipe
+        if recipe and (step.kind == "craft" and step.firstUse or step.kind == "tool" or step.kind == "prep")
+            and recipe.source == "trainer" and not recipe.known then
+            local learnAt = recipe.orange or 1
+            trainer[#trainer + 1] = { lo = learnAt, hi = math.max(learnAt, step.from),
+                cap = math.min(300, learnAt + 1), recipe = recipe, cost = recipe.trainerCost }
+        end
+    end
+    if #ah.items > 0 then list[#list + 1] = ah end
+    if #supplies.items > 0 then list[#list + 1] = supplies end
+    for _, buy in ipairs(vendorRecipes) do
+        list[#list + 1] = { kind = "recipe", key = key, items = { { id = buy.id, n = 1, cost = buy.cost } },
+            cost = buy.cost or 0, recipe = buy.recipe }
+    end
+    -- trainer visits: as few as possible (each goes as late as the first lesson still waiting allows)
+    table.sort(trainer, function(a, b) return a.hi < b.hi end)
+    local visits, at = {}, nil
+    local function Visit(skill)
+        local visit = { kind = "train", key = key, at = skill, cap = 1, ranks = {}, recipes = {}, cost = 0 }
+        visits[#visits + 1] = visit
+        return visit
+    end
+    local first
+    for _, lesson in ipairs(trainer) do
+        if lesson.lo <= entry.from then
+            first = first or Visit(entry.from)
+            lesson.visit = first
+        end
+    end
+    for _, lesson in ipairs(trainer) do
+        if not lesson.visit then
+            if not at or lesson.lo > at.at then at = Visit(lesson.hi) end
+            lesson.visit = at
+        end
+    end
+    for _, lesson in ipairs(trainer) do
+        local visit = lesson.visit
+        visit.cap = math.max(visit.cap, lesson.cap)
+        if lesson.rank then visit.ranks[#visit.ranks + 1] = lesson.rank end
+        if lesson.recipe then visit.recipes[#visit.recipes + 1] = lesson.recipe end
+        visit.cost = visit.cost + (lesson.cost or 0)
+    end
+    return list, visits
+end
+
+--- Places where an errand can be done. Sites are shared between errands (same key).
+local function SitesFor(errand, sites)
+    local Prof = ns.Prof
+    local found = {}
+    local function Add(siteKey, make)
+        local site = sites[siteKey]
+        if not site then
+            site = make()
+            site.siteKey = siteKey
+            sites[siteKey] = site
+        end
+        if SitePoint(site) then found[#found + 1] = site end
+    end
+    local function NPCSite(npc)
+        if not npc or not npc.x or npc.x <= 0 then return end
+        Add("npc:" .. npc.id, function()
+            return { kind = "npc", name = npc.name, zone = npc.zone, areaID = npc.zoneID,
+                x = npc.x / 100, y = npc.y / 100, npc = npc }
+        end)
+    end
+    if errand.kind == "ah" or errand.kind == "supplies" then
+        local faction = UnitFactionGroup and UnitFactionGroup("player")
+        for _, city in ipairs(CAPITALS[faction == "Horde" and "Horde" or "Alliance"]) do
+            Add("city:" .. city.areaID, function()
+                return { kind = "city", name = city.name, zone = city.name, areaID = city.areaID,
+                    x = city.x / 100, y = city.y / 100, approx = true }
+            end)
+        end
+    elseif errand.kind == "recipe" then
+        for _, npc in ipairs(Prof.Vendors(errand.key, errand.recipe)) do NPCSite(npc) end
+    elseif errand.kind == "train" then
+        for _, npc in ipairs(Prof.Trainers(errand.key, errand.cap)) do NPCSite(npc) end
+    end
+    return found
+end
+
+--- Picks the places for a trip's errands and orders them, starting at `start` (may be nil).
+local function PlanTrip(errands, start, network, sites)
+    local legMemo = {}
+    local function LegBetween(a, b)
+        if a == b then return { mode = "ground", seconds = 0, segments = {} } end
+        local row = legMemo[a]
+        if not row then row = {}; legMemo[a] = row end
+        local leg = row[b]
+        if not leg then
+            local from = a == "start" and start or SitePoint(a)
+            if a == "start" and not start then
+                leg = { mode = "ground", seconds = 0, segments = {} }
+            else
+                leg = Leg(from, SitePoint(b), network)
+            end
+            row[b] = leg
+        end
+        return leg
+    end
+    local function Cost(a, b) return LegBetween(a, b).seconds end
+
+    local coverage, open, missing = {}, {}, {}
+    for _, errand in ipairs(errands) do
+        errand.sites = SitesFor(errand, sites)
+        if #errand.sites == 0 then
+            missing[#missing + 1] = errand
+        else
+            open[errand] = true
+            for _, site in ipairs(errand.sites) do
+                coverage[site] = coverage[site] or {}
+                coverage[site][#coverage[site] + 1] = errand
+            end
+        end
+    end
+
+    -- greedy: the place that adds the least travel per errand it settles, inserted where it fits best
+    local tour = {}
+    local function Insertion(site)
+        local best, bestAt = huge, 1
+        for position = 1, #tour + 1 do
+            local before = position == 1 and "start" or tour[position - 1]
+            local after = tour[position]
+            local added = Cost(before, site) + (after and (Cost(site, after) - Cost(before, after)) or 0)
+            if added < best then best, bestAt = added, position end
+        end
+        return best, bestAt
+    end
+    while next(open) do
+        local pick, pickAt, pickScore
+        for site, list in pairs(coverage) do
+            local settles = 0
+            for _, errand in ipairs(list) do if open[errand] then settles = settles + 1 end end
+            if settles > 0 then
+                local added, position = Insertion(site)
+                local score = (added + 1) / settles
+                if not pickScore or score < pickScore then pick, pickAt, pickScore = site, position, score end
+            end
+        end
+        if not pick then break end
+        table.insert(tour, pickAt, pick)
+        for _, errand in ipairs(coverage[pick]) do open[errand] = nil end
+    end
+
+    -- best order of the places picked, then drop any place whose errands others already settle
+    local function Reorder()
+        local count, cost = #tour, {}
+        for i = 0, count do
+            cost[i] = {}
+            for j = 1, count do
+                cost[i][j] = i == j and 0 or Cost(i == 0 and "start" or tour[i], tour[j])
+            end
+        end
+        local order = Route.Order(count, cost)
+        local ordered = {}
+        for position, index in ipairs(order) do ordered[position] = tour[index] end
+        tour = ordered
+    end
+    Reorder()
+    local function Settled(without)
+        for _, errand in ipairs(errands) do
+            if #errand.sites > 0 then
+                local ok = false
+                for _, site in ipairs(tour) do
+                    if site ~= without then
+                        for _, candidate in ipairs(errand.sites) do
+                            if candidate == site then ok = true break end
+                        end
+                    end
+                    if ok then break end
+                end
+                if not ok then return false end
+            end
+        end
+        return true
+    end
+    local dropped, any = true, false
+    while dropped do
+        dropped = false
+        for index = #tour, 1, -1 do
+            if Settled(tour[index]) then
+                table.remove(tour, index)
+                dropped, any = true, true
+                break
+            end
+        end
+    end
+    if any then Reorder() end
+
+    -- every errand at the first place of the trip that can settle it
+    local stops = {}
+    for position, site in ipairs(tour) do
+        stops[position] = { site = site, errands = {}, order = position, cost = 0,
+            leg = LegBetween(position == 1 and "start" or tour[position - 1], site) }
+    end
+    for _, errand in ipairs(errands) do
+        for _, stop in ipairs(stops) do
+            local fits = false
+            for _, candidate in ipairs(errand.sites) do if candidate == stop.site then fits = true break end end
+            if fits then
+                stop.errands[#stop.errands + 1] = errand
+                stop.cost = stop.cost + (errand.cost or 0)
+                break
+            end
+        end
+    end
+    local seconds = 0
+    for _, stop in ipairs(stops) do
+        seconds = seconds + stop.leg.seconds -- the first one is 0 when the start is not known
+        local site = stop.site
+        stop.continent, stop.cx, stop.cy = site.point.continent, site.point.cx, site.point.cy
+    end
+    if not start and stops[1] then stops[1].leg = nil end
+    return stops, seconds, missing
+end
+
+--- Builds the route for the professions given: { { key, from, to, plan }, ... }.
+-- Result: { trips = { { index, craft = { { key, from, to } }, stops, seconds, cost, missing } },
+--           seconds, cost, stops, flightCount, professions, time }
+function ProfRoute.Compute(entries)
+    local network = Route.Network()
+    local sites = {}
+    local result = { trips = {}, seconds = 0, cost = 0, stops = 0, flightCount = network.flightCount,
+        professions = entries, time = time and time() or 0 }
+    local first = {}
+    local visitsByKey, longest = {}, 0
+    for _, entry in ipairs(entries) do
+        local list, visits = Errands(entry)
+        for _, errand in ipairs(list) do first[#first + 1] = errand end
+        -- a first visit at the current skill joins the first trip
+        if visits[1] and visits[1].at <= entry.from then
+            first[#first + 1] = table.remove(visits, 1)
+        end
+        visitsByKey[entry.key] = visits
+        longest = math.max(longest, #visits)
+    end
+    -- trip 1 now; trip n: craft every profession up to its next lesson, then the trainers
+    local start = PlayerPoint()
+    local plans = {}
+    plans[1] = { errands = first, craft = {} }
+    for index = 1, longest do
+        local errands, craft = {}, {}
+        for _, entry in ipairs(entries) do
+            local visit = visitsByKey[entry.key][index]
+            if visit then
+                errands[#errands + 1] = visit
+                craft[#craft + 1] = { key = entry.key, to = visit.at }
+            end
+        end
+        plans[#plans + 1] = { errands = errands, craft = craft }
+    end
+    -- crafting what is left after the last trip
+    local finish = {}
+    for _, entry in ipairs(entries) do finish[#finish + 1] = { key = entry.key, to = entry.to } end
+    result.finish = finish
+
+    local skill = {}
+    for _, entry in ipairs(entries) do skill[entry.key] = entry.from end
+    for index, trip in ipairs(plans) do
+        if #trip.errands > 0 then
+            local stops, seconds, missing = PlanTrip(trip.errands, start, network, sites)
+            for _, step in ipairs(trip.craft) do
+                step.from = skill[step.key]
+                skill[step.key] = step.to
+            end
+            local cost = 0
+            for _, stop in ipairs(stops) do cost = cost + stop.cost end
+            local entry = { index = #result.trips + 1, craft = trip.craft, stops = stops, seconds = seconds,
+                cost = cost, missing = missing, now = index == 1 }
+            result.trips[#result.trips + 1] = entry
+            result.seconds = result.seconds + seconds
+            result.cost = result.cost + cost
+            result.stops = result.stops + #stops
+            if stops[#stops] then start = stops[#stops].site.point end
+        end
+    end
+    for _, step in ipairs(finish) do step.from = skill[step.key] end
+    routeCache = result
+    return result
+end
+
+function ProfRoute.Get() return routeCache end
+function ProfRoute.Invalidate() routeCache = nil end

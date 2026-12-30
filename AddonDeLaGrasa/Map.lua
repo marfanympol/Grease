@@ -487,3 +487,22 @@ function Map.SendToTomTom()
     end
     return sent
 end
+
+Map.PointTo = PointTo
+
+--- Sends a list of points ({ mapID, x, y (0-1), title }) to TomTom, replacing the ones sent
+-- before. Returns the count, or nil without TomTom.
+function Map.SendPointsToTomTom(points)
+    if not Map.HasTomTom() then return nil end
+    Map.ClearTomTom()
+    local sent = 0
+    for _, point in ipairs(points) do
+        local ok, uid = pcall(TomTom.AddWaypoint, TomTom, point.mapID, point.x, point.y,
+            { title = point.title, persistent = false, minimap = true, world = true, from = "Addon de la grasa" })
+        if ok then
+            sent = sent + 1
+            if uid then tomtomWaypoints[#tomtomWaypoints + 1] = uid end
+        end
+    end
+    return sent
+end

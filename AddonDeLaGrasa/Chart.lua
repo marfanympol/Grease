@@ -281,10 +281,15 @@ function Chart.Create(parent, width, height)
         message:Show()
     end
 
+    -- the readout is rebuilt only when the point under the cursor changes, not every frame
+    local shown
     chart:SetScript("OnUpdate", function()
         if not chart:IsMouseOver() or #points == 0 then
-            cross:Hide()
-            readout:Hide()
+            if shown then
+                cross:Hide()
+                readout:Hide()
+                shown = nil
+            end
             return
         end
         local scale = plot:GetEffectiveScale()
@@ -296,7 +301,8 @@ function Chart.Create(parent, width, height)
             local d = abs(point.x - cursor)
             if d < distance then best, distance = point, d end
         end
-        if not best then return end
+        if not best or best == shown then return end
+        shown = best
         cross:ClearAllPoints()
         cross:SetPoint("BOTTOMLEFT", plot, "BOTTOMLEFT", best.x, 0)
         cross:SetHeight(plotHeight)

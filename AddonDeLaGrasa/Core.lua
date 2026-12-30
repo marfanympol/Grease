@@ -455,17 +455,23 @@ end
 ------------------------------------------------------------------------
 local events = CreateFrame("Frame")
 local refreshQueued = false
+local refreshFull = false
 
 --- Coalesces bursts of events into a single UI refresh.
-function ns.QueueRefresh()
+-- kind: nil (anything may have changed), "names" (item names arrived: only redraw the lists),
+-- "quest" (the quest log: only the writ pages depend on it). A full refresh wins over a redraw.
+function ns.QueueRefresh(kind)
     -- bags or purchases changed: has a shopping list just been completed?
-    if ns.Prof and ns.Prof.QueueBoughtCheck then ns.Prof.QueueBoughtCheck() end
-    if refreshQueued then return end
+    if kind == nil and ns.Prof and ns.Prof.QueueBoughtCheck then ns.Prof.QueueBoughtCheck() end
     if not (ns.UI and ns.UI.IsShown and ns.UI.IsShown()) then return end
+    if kind == nil or (kind == "quest" and ns.UI.UsesQuests and ns.UI.UsesQuests()) then refreshFull = true end
+    if refreshQueued then return end
     refreshQueued = true
     C_Timer.After(0.4, function()
         refreshQueued = false
-        if ns.UI.IsShown() then ns.UI.Refresh() end
+        local full = refreshFull
+        refreshFull = false
+        if ns.UI.IsShown() then ns.UI.Refresh(not full) end
     end)
 end
 
@@ -505,7 +511,10 @@ events:SetScript("OnEvent", function(_, event, arg1)
         ns.Map.Init()
         ns.MinimapButton.Init()
         QueueLearn()
-    elseif event == "GET_ITEM_INFO_RECEIVED" or event == "BAG_UPDATE_DELAYED" then
+    elseif event == "GET_ITEM_INFO_RECEIVED" then
+        -- arrives by the hundred while names load: the lists are only redrawn
+        ns.QueueRefresh("names")
+    elseif event == "BAG_UPDATE_DELAYED" then
         ns.QueueRefresh()
     elseif event == "QUEST_ACCEPTED" or event == "QUEST_TURNED_IN" or event == "QUEST_LOG_UPDATE" then
         if ns.db and event == "QUEST_TURNED_IN" and ns.WritByQuest[arg1] then
@@ -513,7 +522,7 @@ events:SetScript("OnEvent", function(_, event, arg1)
         end
         if ns.db then
             QueueLearn()
-            ns.QueueRefresh()
+            ns.QueueRefresh(event == "QUEST_LOG_UPDATE" and "quest" or nil)
         end
     end
 end)

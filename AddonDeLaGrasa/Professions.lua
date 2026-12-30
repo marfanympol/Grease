@@ -771,28 +771,50 @@ end
 ------------------------------------------------------------------------
 -- Current skill
 ------------------------------------------------------------------------
---- Returns rank, maxRank for a profession, or nil when the character does not have it.
-function Prof.GetSkill(prof)
+-- Every skill the character has, read at most once per frame (a page refresh asks for each
+-- profession several times): { [skillLine] = { rank, maxRank } } and { [name] = { rank, maxRank } }.
+local skillsByLine, skillsByName, skillsAt = {}, {}, nil
+
+local function ReadSkills()
+    local now = GetTime and GetTime() or 0
+    if skillsAt == now then return end
+    skillsAt = now
+    wipe(skillsByLine)
+    wipe(skillsByName)
     if GetProfessions and GetProfessionInfo then
-        local ok, a, b, c, d, e = pcall(GetProfessions)
-        if ok then
-            for _, index in ipairs({ a, b, c, d, e }) do
+        -- one slot per kind of profession, nil when empty: an empty first slot (a profession just
+        -- unlearned) must not hide the ones after it, so every slot is read, not only up to a nil
+        local slots = { pcall(GetProfessions) }
+        if slots[1] then
+            for slot = 2, table.maxn(slots) do
+                local index = slots[slot]
                 if index then
                     local okInfo, _, _, rank, maxRank, _, _, skillLine = pcall(GetProfessionInfo, index)
-                    if okInfo and skillLine == prof.skillLine then return rank, maxRank end
+                    if okInfo and skillLine then skillsByLine[skillLine] = { rank, maxRank } end
                 end
             end
         end
     end
     if GetNumSkillLines and GetSkillLineInfo then
         local okCount, count = pcall(GetNumSkillLines)
-        local wanted = L[prof.label]
         for index = 1, (okCount and count or 0) do
             local okLine, name, isHeader, _, rank, _, _, maxRank = pcall(GetSkillLineInfo, index)
-            if okLine and not isHeader and (name == wanted or name == prof.key) then return rank, maxRank end
+            if okLine and name and not isHeader then skillsByName[name] = { rank, maxRank } end
         end
     end
+end
+
+--- Returns rank, maxRank for a profession, or nil when the character does not have it.
+function Prof.GetSkill(prof)
+    ReadSkills()
+    local skill = skillsByLine[prof.skillLine] or skillsByName[L[prof.label]] or skillsByName[prof.key]
+    if skill then return skill[1], skill[2] end
     return nil
+end
+
+--- Forget the skills read this frame (after learning or unlearning a profession).
+function Prof.ForgetSkills()
+    skillsAt = nil
 end
 
 ------------------------------------------------------------------------
@@ -1376,7 +1398,12 @@ local function Shopping(key, steps, to, options)
             spare[itemID] = spare[itemID] - used
             entry.via = via
             entry.craftNeed = (entry.craftNeed or 0) + quantity
+            -- when it is first needed (the skill of that step) and how deep in the chain it sits
+            entry.firstAt = min(entry.firstAt or skill, skill)
+            entry.depth = max(entry.depth or 0, depth)
             entry.craftUsed = (entry.craftUsed or 0) + used
+            -- the skill of the first step that what is already crafted does not cover
+            if quantity - used > 0.001 then entry.shortAt = min(entry.shortAt or skill, skill) end
             for _, reagent in ipairs(via.reagents) do
                 Add(reagent.id, (quantity - used) / via.yield * reagent.count, full / via.yield * reagent.count,
                     depth + 1, skill, itemID)
@@ -1448,6 +1475,7 @@ local function Shopping(key, steps, to, options)
                 via = via, crafts = via and rest > 0 and ceil(rest / (via.yield or 1) - 0.001) or 0,
                 firstReagent = via and via.reagents[1] and via.reagents[1].id,
                 parents = #entry.parents > 0 and entry.parents or nil,
+                at = entry.firstAt, shortAt = entry.shortAt, depth = entry.depth,
             }
             shopping[#shopping + 1] = row
             crafted[itemID] = row
@@ -1482,6 +1510,72 @@ local function Shopping(key, steps, to, options)
     for itemID, factor in pairs(savedFactor) do priceFactor[itemID] = factor end
     Prof.WipePrices()
     return shopping
+end
+
+-- A few missing out of many are bad luck with skill-ups, not a batch still to craft
+local PREP_SMALL = 0.05
+
+--- Reagents crafted on the way (Bolts of Cloth, Grinding Stones...) as steps of their own, so the
+-- plan says to make them before the crafts that use them: all at the start when the skill already
+-- allows their recipe, else right before the first step that needs them. Deeper reagents first
+-- (the Bolts before what is made from Bolts). They cost nothing extra: their materials are already
+-- in the shopping list and their price in the steps that use them.
+local function AddPrepSteps(result, from)
+    local preps, byItem = {}, {}
+    for _, row in ipairs(result.shopping) do
+        if row.kind == "craft" and row.via and (row.crafts or 0) > 0 then
+            local at = (row.via.orange or 1) <= from and from or (row.at or from)
+            -- The plan also levels with this recipe before it is needed: the batch goes after that
+            -- step. Before it, the batch would use up the step's crafts and its number never reach 0.
+            for _, step in ipairs(result.steps) do
+                if step.kind == "craft" and step.recipe.product == row.id and step.to > at
+                    and step.to <= (row.at or from) then
+                    at = step.to
+                end
+            end
+            -- nearly all crafted: what is missing waits for the step that runs short
+            if (row.used or 0) > 0 and row.quantity <= max(1, (row.used + row.quantity) * PREP_SMALL) then
+                at = max(at, row.shortAt or at)
+            end
+            local prep = { kind = "prep", item = row.id, recipe = row.via, crafts = row.crafts,
+                quantity = row.quantity, from = at, to = at, cost = 0, name = row.name, depth = row.depth or 1,
+                parents = row.parents }
+            preps[#preps + 1] = prep
+            byItem[row.id] = prep
+        end
+    end
+    if #preps == 0 then return end
+    -- what is made from another batch cannot come before it
+    for _ = 1, #preps do
+        local moved = false
+        for _, prep in ipairs(preps) do
+            for _, reagent in ipairs(prep.recipe.reagents) do
+                local child = byItem[reagent.id]
+                if child and child ~= prep and child.from > prep.from then
+                    prep.from, prep.to, moved = child.from, child.from, true
+                end
+            end
+        end
+        if not moved then break end
+    end
+    for _, prep in ipairs(preps) do prep.start = prep.from == from or nil end
+    table.sort(preps, function(a, b)
+        if a.from ~= b.from then return a.from < b.from end
+        if a.depth ~= b.depth then return a.depth > b.depth end
+        return a.name < b.name
+    end)
+    local merged, cursor = {}, 1
+    for _, step in ipairs(result.steps) do
+        -- after a training reminder: the rank comes first
+        while preps[cursor] and step.kind ~= "train" and step.from >= preps[cursor].from do
+            merged[#merged + 1] = preps[cursor]
+            cursor = cursor + 1
+        end
+        merged[#merged + 1] = step
+    end
+    for index = cursor, #preps do merged[#merged + 1] = preps[index] end
+    result.steps = merged
+    result.prepSteps = #preps
 end
 
 --- Steps, training reminders and shopping list from the recipe chosen for every point.
@@ -1606,6 +1700,7 @@ function Prof.Build(key, from, to, last, options, result, candidates, CostAt, pe
     result.steps = final
 
     result.shopping = Shopping(key, result.steps, to, options)
+    AddPrepSteps(result, from)
     table.sort(result.shopping, function(a, b) return (a.cost or 0) > (b.cost or 0) end)
     result.toBuy, result.learnTotal = 0, 0
     for _, entry in ipairs(result.shopping) do result.toBuy = result.toBuy + (entry.cost or 0) end

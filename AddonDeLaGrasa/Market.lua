@@ -157,7 +157,7 @@ end
 local VENDOR_NEAR = 0.25 -- scans keep the listings up to 25% over the vendor price
 Market.VENDOR_NEAR = VENDOR_NEAR
 local DISCOVER_RANGES = { { 1, 40000 }, { 180000, 280000 } }
-local DISCOVER_CHECKS = 2000 -- local lookups per step
+local DISCOVER_CHECKS = 1000 -- local lookups per step (kept small: each step runs in one frame)
 local DISCOVER_ASKS = 10 -- names the client has to fetch, per step
 local DISCOVER_STEP = 0.5
 
@@ -344,14 +344,25 @@ function Market.DiscoverState() return discover end
 ------------------------------------------------------------------------
 local indexer = { running = false, cursor = 1, done = 0 }
 
+-- Counting the names walks the whole table: done at most every COUNT_EVERY seconds.
+local COUNT_EVERY = 5
+local counted = { at = nil, n = 0, of = nil }
+local function CountNames(names)
+    local now = GetTime and GetTime() or 0
+    if counted.of ~= names or not counted.at or now - counted.at >= COUNT_EVERY then
+        local count = 0
+        for _ in pairs(names) do count = count + 1 end
+        counted.at, counted.n, counted.of = now, count, names
+    end
+    return counted.n
+end
+
 --- Share of the index that already has a name in the client's language (0-1), or nil on English clients.
 function Market.IndexProgress()
     local names = LocalNames()
     if not names then return nil end
-    local count = 0
-    for _ in pairs(names) do count = count + 1 end
-    indexer.done = count
-    return min(1, count / #index.ids)
+    indexer.done = CountNames(names)
+    return min(1, indexer.done / #index.ids)
 end
 
 local function IndexStep()
@@ -376,8 +387,7 @@ local function IndexStep()
         end
         indexer.cursor = indexer.cursor + 1
     end
-    indexer.done = 0
-    for _ in pairs(names) do indexer.done = indexer.done + 1 end
+    indexer.done = CountNames(names)
     if indexer.cursor > #index.ids then
         -- second pass picks up the names that arrived after being requested
         if indexer.pass == 2 or indexer.done >= #index.ids then
@@ -595,6 +605,7 @@ end)
 -- need a recent scan. Every listing cheap enough to leave a profit is counted,
 -- not only the cheapest one.
 local scan = { running = false, results = {}, time = nil }
+local CROSS_PAIRS = { { "neutral", "faction" }, { "faction", "neutral" } } -- buy at one house, sell at the other
 Market.FLIP_PROFITS = { 1000, 5000, 20000 }
 Market.FLIP_ROIS = { 0.1, 0.25, 0.5 }
 Market.FLIP_AGES = { 3, 12, 48 } -- hours
@@ -731,12 +742,13 @@ function Market.ScanFlips(options, onProgress, onDone)
     end
     scan.running, scan.results, scan.options, scan.mode = true, {}, options, mode
     local cursor = 1
-    local driver = CreateFrame("Frame")
-    driver:SetScript("OnUpdate", function(self)
+    -- one frame for every scan: frames are never freed
+    scan.driver = scan.driver or CreateFrame("Frame")
+    scan.driver:SetScript("OnUpdate", function(self)
         local stop = min(#ids, cursor + SCAN_BATCH - 1)
         for i = cursor, stop do
             if mode == "cross" then
-                for _, pair in ipairs({ { "neutral", "faction" }, { "faction", "neutral" } }) do
+                for _, pair in ipairs(CROSS_PAIRS) do
                     local ok, flip = pcall(CheckCross, ids[i], pair[1], pair[2], options)
                     if ok and flip then scan.results[#scan.results + 1] = flip end
                 end

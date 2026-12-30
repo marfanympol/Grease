@@ -22,7 +22,8 @@ local floor, max, min, ipairs, pairs, type, pcall, time, sort, tonumber, format,
 
 local AH = C_AuctionHouse
 local COOLDOWN = 15 * 60 -- the game allows one full list every 15 minutes
-local CHUNK = 1500 -- auctions read per frame
+local CHUNK = 1500 -- auctions read per frame, at most
+local FRAME_BUDGET = 6 -- milliseconds of reading per frame, so the game keeps its frame rate
 local LEVELS = 6 -- cheapest price levels kept per item
 local VENDOR_LEVELS = 40 -- price levels kept per item when it sells near its vendor price
 local DAY = 86400
@@ -257,7 +258,13 @@ local function StartReading()
             return
         end
         local last = min(total - 1, index + CHUNK - 1)
+        local started = debugprofilestop and debugprofilestop()
         for i = index, last do
+            -- out of time for this frame: the rest waits for the next one
+            if started and i > index and (i - index) % 100 == 0 and debugprofilestop() - started > FRAME_BUDGET then
+                last = i - 1
+                break
+            end
             local ok, name, _, count, quality, _, level, _, _, _, buyout, _, _, _, _, _, _, itemID =
                 pcall(AH.GetReplicateItemInfo, i)
             if ok and itemID and count and count > 0 and buyout and buyout > 0 then

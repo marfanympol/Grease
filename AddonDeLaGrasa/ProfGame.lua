@@ -319,6 +319,11 @@ events:SetScript("OnEvent", function(_, event, arg1)
         Queue(Game.Capture) -- the window, if open, says the rest
     elseif event == "TRAINER_SHOW" or event == "TRAINER_UPDATE" then
         Queue(Game.CaptureTrainer)
+    elseif event == "SKILL_LINES_CHANGED" then
+        -- a profession learned, unlearned or skilled up: the list of professions changes now
+        if ns.Prof and ns.Prof.ForgetSkills then ns.Prof.ForgetSkills() end
+        if ns.QueueRefresh then ns.QueueRefresh() end
+        Queue(Game.Capture)
     else
         Queue(Game.Capture)
     end
