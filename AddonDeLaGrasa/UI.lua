@@ -1946,11 +1946,25 @@ function RouteUI.ErrandText(errand)
     if errand.kind == "ah" then return format(L.PROF_ROUTE_DO_AH, #errand.items, prof) end
     if errand.kind == "supplies" then return format(L.PROF_ROUTE_DO_SUPPLIES, #errand.items, prof) end
     if errand.kind == "recipe" then return format(L.PROF_ROUTE_DO_RECIPE, ns.Prof.ItemName(errand.items[1].id)) end
-    if errand.kind == "rank" then return RouteUI.RankText(errand.key, errand.rank, errand.source) end
+    if errand.kind == "rank" then
+        local text = RouteUI.RankText(errand.key, errand.rank, errand.source)
+        return errand.craftTo and text .. " (" .. format(L.PROF_ROUTE_CRAFT_TO, errand.craftTo) .. ")" or text
+    end
+    -- one visit, lesson by lesson: "1 recipes, craft to 290, 1 recipes"
     local parts = {}
-    for _, rank in ipairs(errand.ranks or {}) do parts[#parts + 1] = L[rank.label] end
-    if errand.recipes and #errand.recipes > 0 then parts[#parts + 1] = format(L.PROF_ROUTE_RECIPES, #errand.recipes) end
+    for _, group in ipairs(errand.groups) do
+        if group.craftTo then parts[#parts + 1] = format(L.PROF_ROUTE_CRAFT_TO, group.craftTo) end
+        for _, rank in ipairs(group.ranks) do parts[#parts + 1] = L[rank.label] end
+        if #group.recipes > 0 then parts[#parts + 1] = format(L.PROF_ROUTE_RECIPES, #group.recipes) end
+    end
     return format(L.PROF_ROUTE_DO_TRAIN, prof, table.concat(parts, ", "))
+end
+
+--- True when something has to be crafted at a stop (or on the way) before its lessons are over.
+function RouteUI.CraftsAt(errand)
+    if errand.craftTo then return true end
+    for _, group in ipairs(errand.groups or {}) do if group.craftTo then return true end end
+    return false
 end
 
 --- "Alchemy 112 > 125,  Tailoring 80 > 150"
@@ -1991,6 +2005,7 @@ function RouteUI.RowTooltip(row, item)
             for _, recipe in ipairs(errand.recipes or {}) do
                 PairLine(ns.Prof.RecipeName(recipe), recipe.trainerCost and ns.Money(recipe.trainerCost) or "")
             end
+            if RouteUI.CraftsAt(errand) then DimLine(L.PROF_ROUTE_STAY_TT) end
         end
         GameTooltip:AddLine(" ")
         if stop.leg then
@@ -2142,12 +2157,14 @@ function RouteUI.Build(page)
             if row.kind == "craft" then return DIM_HEX .. (row.last and L.PROF_ROUTE_CRAFT_LAST or L.PROF_ROUTE_CRAFT_SUB) .. "|r" end
             if row.kind == "missing" then return DIM_HEX .. L.PROF_ROUTE_NOWHERE_SUB .. "|r" end
             if row.kind ~= "stop" then return "" end
-            local names = {}
+            local names, crafts = {}, false
             for _, errand in ipairs(row.stop.errands) do
+                crafts = crafts or RouteUI.CraftsAt(errand)
                 for _, item in ipairs(errand.items or {}) do
                     if #names < 6 then names[#names + 1] = item.n .. " x " .. ns.Prof.ItemName(item.id) end
                 end
             end
+            if #names == 0 and crafts then names[1] = L.PROF_ROUTE_STAY end
             return DIM_HEX .. table.concat(names, ", ") .. "|r"
         end },
         { title = L.PROF_ROUTE_COL_TRAVEL, width = 134, text = function(row)

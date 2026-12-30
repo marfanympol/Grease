@@ -295,8 +295,29 @@ local function PathCost(order, cost)
     return total
 end
 
-local function ExactOrder(count, cost)
-    local best, bestCost = nil, huge
+-- before (optional): before[j] = { i, ... }, the points that must be visited before j. Both orders
+-- return nil when that cannot be met. limit (optional): only an order cheaper than this counts.
+local function Ready(before, candidate, used)
+    local needed = before and before[candidate]
+    if not needed then return true end
+    for _, index in ipairs(needed) do
+        if not used[index] then return false end
+    end
+    return true
+end
+
+local function Allowed(order, before)
+    if not before then return true end
+    local used = {}
+    for _, index in ipairs(order) do
+        if not Ready(before, index, used) then return false end
+        used[index] = true
+    end
+    return true
+end
+
+local function ExactOrder(count, cost, before, limit)
+    local best, bestCost = nil, limit or huge
     local order, used = {}, {}
     local function Visit(previous, depth, running)
         if running >= bestCost then return end
@@ -307,7 +328,7 @@ local function ExactOrder(count, cost)
             return
         end
         for candidate = 1, count do
-            if not used[candidate] then
+            if not used[candidate] and Ready(before, candidate, used) then
                 used[candidate] = true
                 order[depth] = candidate
                 Visit(candidate, depth + 1, running + cost[previous][candidate])
@@ -319,16 +340,18 @@ local function ExactOrder(count, cost)
     return best
 end
 
-local function HeuristicOrder(count, cost)
+local function HeuristicOrder(count, cost, before)
     -- nearest neighbour ...
     local order, used, previous = {}, {}, 0
     for position = 1, count do
         local pick, pickCost
         for candidate = 1, count do
-            if not used[candidate] and (not pick or cost[previous][candidate] < pickCost) then
+            if not used[candidate] and (not pick or cost[previous][candidate] < pickCost)
+                and Ready(before, candidate, used) then
                 pick, pickCost = candidate, cost[previous][candidate]
             end
         end
+        if not pick then return nil end
         used[pick] = true
         order[position] = pick
         previous = pick
@@ -346,7 +369,7 @@ local function HeuristicOrder(count, cost)
                     low, high = low + 1, high - 1
                 end
                 local candidateCost = PathCost(order, cost)
-                if candidateCost < bestCost - 0.001 then
+                if candidateCost < bestCost - 0.001 and Allowed(order, before) then
                     bestCost, improved = candidateCost, true
                 else
                     low, high = i, j
@@ -535,18 +558,28 @@ function Route.Leg(from, to, network)
 end
 
 --- Best visiting order of `count` points; cost[i][j] for i = 0 (the start) .. count.
-function Route.Order(count, cost)
-    if count == 0 then return {} end
-    return count <= EXACT_LIMIT and ExactOrder(count, cost) or HeuristicOrder(count, cost)
+-- before, limit: see ExactOrder. Returns the order and its cost, or nil.
+function Route.Order(count, cost, before, limit)
+    if count == 0 then return {}, 0 end
+    local order
+    if count <= EXACT_LIMIT then
+        order = ExactOrder(count, cost, before, limit)
+    else
+        order = HeuristicOrder(count, cost, before)
+    end
+    if not order then return nil end
+    return order, PathCost(order, cost)
 end
 
 ------------------------------------------------------------------------
 -- Professions route: every errand of the professions being levelled, one trip at a time
 ------------------------------------------------------------------------
 -- Errands: materials on the Auction House, materials from a trade supplies vendor, recipes
--- from a vendor, and the trainer (ranks and recipes). Purchases all go in the first trip;
--- a trainer visit can only happen once the skill reaches what it teaches, so the levelling is
--- cut into trips: craft until some profession needs its trainer, travel, craft on.
+-- from a vendor, and the trainer (ranks and recipes). Purchases all go in the first trip.
+-- A trainer only teaches a lesson once the skill reaches it. Instead of coming back for the next
+-- one, the materials are bought first and the crafting in between is done next to the trainer, so
+-- one visit gives every lesson. Another trip is only planned when a rank has to be earned
+-- somewhere else in the middle (a quest) or no single trainer teaches everything.
 -- Each errand can be done at several places (any trainer of the right rank, any capital);
 -- the places are picked and ordered together, from where the character stands.
 local ProfRoute = {}
@@ -587,7 +620,10 @@ local function Errands(entry)
     local key, plan, list = entry.key, entry.plan, {}
     local ah = { kind = "ah", key = key, items = {}, cost = 0 }
     local supplies = { kind = "supplies", key = key, items = {}, cost = 0 }
-    local vendorRecipes = {}
+    local vendorRecipes, usedAt = {}, {}
+    for _, step in ipairs(plan.steps or {}) do
+        if step.recipe and step.from then usedAt[step.recipe] = math.min(usedAt[step.recipe] or huge, step.from) end
+    end
     local function Item(errand, id, count, cost, need, unit)
         errand.items[#errand.items + 1] = { id = id, n = count, cost = cost, need = need, unit = unit }
         errand.cost = errand.cost + (cost or 0)
@@ -624,7 +660,7 @@ local function Errands(entry)
     if #supplies.items > 0 then list[#list + 1] = supplies end
     for _, buy in ipairs(vendorRecipes) do
         list[#list + 1] = { kind = "recipe", key = key, items = { { id = buy.id, n = 1, cost = buy.cost } },
-            cost = buy.cost or 0, recipe = buy.recipe }
+            cost = buy.cost or 0, recipe = buy.recipe, needAt = (usedAt[buy.recipe] or 0) + 1 }
     end
     -- trainer visits: as few as possible (each goes as late as the first lesson still waiting allows)
     table.sort(trainer, function(a, b) return a.hi < b.hi end)
@@ -715,7 +751,85 @@ local function SitesFor(errand, sites)
     elseif errand.kind == "rank" then
         for _, npc in ipairs(Prof.Trainers(errand.key, errand.cap, true)) do NPCSite(npc) end
     end
+    if errand.only then
+        for index = #found, 1, -1 do
+            if not errand.only[found[index]] then table.remove(found, index) end
+        end
+    end
     return found
+end
+
+--- One profession's errands trip by trip: { { errands, at, reach }, ... }.
+-- at: the skill to craft up to before the trip (nil for the first); reach: the skill after it.
+-- All its lessons are merged into one trainer visit ("stay") with the crafting in between done
+-- there: stay.groups = { { ranks, recipes, craftTo }, ... }. errand.after lists the errands that
+-- have to be done before it: what is crafted at the trainer has to be bought first.
+local function Segments(entry, list, visits, sites)
+    local trips = { { errands = list, reach = entry.from } }
+    local trip, stay = trips[1], nil
+    local goods = {} -- what crafting on may need: materials, recipes, books and quest ranks
+    for _, errand in ipairs(list) do goods[#goods + 1] = errand end
+    local function NewTrip(at)
+        trip, stay = { errands = {}, at = at, reach = at }, nil
+        trips[#trips + 1] = trip
+    end
+    local function Needs(errand, at)
+        errand.after = errand.after or {}
+        for _, good in ipairs(goods) do
+            if good ~= errand and (good.needAt or 0) <= at then errand.after[good] = true end
+        end
+    end
+    for _, visit in ipairs(visits) do
+        local at = visit.at
+        for _, piece in ipairs(SplitVisit(visit)) do
+            if piece.kind == "rank" and piece.source.how == "book" then
+                -- the book can be bought long before the skill to read it
+                piece.needAt = at
+                list[#list + 1] = piece
+                goods[#goods + 1] = piece
+            elseif piece.kind == "rank" then
+                if stay then
+                    -- the quest giver may also be a trainer: then everything happens there
+                    local own, shared = {}, nil
+                    for _, site in ipairs(SitesFor(stay, sites)) do own[site] = true end
+                    for _, site in ipairs(SitesFor(piece, sites)) do
+                        if own[site] then shared = shared or {}; shared[site] = true end
+                    end
+                    if shared then stay.only, piece.only = shared, shared else NewTrip(at) end
+                end
+                if at > trip.reach then piece.craftTo, trip.reach = at, at end
+                if at > entry.from or piece.source.bring then Needs(piece, at) end
+                piece.needAt = at
+                trip.errands[#trip.errands + 1] = piece
+                goods[#goods + 1] = piece
+            else
+                if stay then
+                    local ranks = {}
+                    for _, rank in ipairs(stay.ranks) do ranks[#ranks + 1] = rank end
+                    for _, rank in ipairs(piece.ranks) do ranks[#ranks + 1] = rank end
+                    local both = { kind = "train", key = entry.key, cap = math.max(stay.cap, piece.cap), ranks = ranks,
+                        only = stay.only }
+                    if #SitesFor(both, sites) > 0 or #SitesFor(stay, sites) == 0 then
+                        stay.cap, stay.ranks, stay.cost = both.cap, ranks, stay.cost + piece.cost
+                        for _, recipe in ipairs(piece.recipes) do stay.recipes[#stay.recipes + 1] = recipe end
+                    else
+                        NewTrip(at)
+                    end
+                end
+                if not stay then
+                    stay = { kind = "train", key = entry.key, cap = piece.cap, ranks = piece.ranks, recipes = {},
+                        cost = piece.cost, groups = {} }
+                    for _, recipe in ipairs(piece.recipes) do stay.recipes[#stay.recipes + 1] = recipe end
+                    trip.errands[#trip.errands + 1] = stay
+                end
+                local group = { ranks = piece.ranks, recipes = piece.recipes }
+                if at > trip.reach then group.craftTo, trip.reach = at, at end
+                stay.groups[#stay.groups + 1] = group
+                if at > entry.from then Needs(stay, at) end
+            end
+        end
+    end
+    return trips
 end
 
 --- Picks the places for a trip's errands and orders them, starting at `start` (may be nil).
@@ -781,20 +895,47 @@ local function PlanTrip(errands, start, network, sites)
         for _, errand in ipairs(coverage[pick]) do open[errand] = nil end
     end
 
-    -- best order of the places picked, then drop any place whose errands others already settle
-    local function Reorder()
-        local count, cost = #tour, {}
+    -- which place of a tour settles each errand (the first that can)
+    local function Assign(places)
+        local assigned = {}
+        for _, errand in ipairs(errands) do
+            for index, site in ipairs(places) do
+                for _, candidate in ipairs(errand.sites) do
+                    if candidate == site then assigned[errand] = index break end
+                end
+                if assigned[errand] then break end
+            end
+        end
+        return assigned
+    end
+    -- best order of some places, minding what has to be done before what; nil when none is under limit
+    local function Arrange(places, limit)
+        local count, cost, before = #places, {}, {}
         for i = 0, count do
             cost[i] = {}
             for j = 1, count do
-                cost[i][j] = i == j and 0 or Cost(i == 0 and "start" or tour[i], tour[j])
+                cost[i][j] = i == j and 0 or Cost(i == 0 and "start" or places[i], places[j])
             end
         end
-        local order = Route.Order(count, cost)
+        local assigned = Assign(places)
+        for errand, index in pairs(assigned) do
+            for needed in pairs(errand.after or {}) do
+                local earlier = assigned[needed]
+                if earlier and earlier ~= index then
+                    before[index] = before[index] or {}
+                    before[index][#before[index] + 1] = earlier
+                end
+            end
+        end
+        local order, total = Route.Order(count, cost, before, limit)
+        if not order and not limit then order, total = Route.Order(count, cost) end -- they need each other
+        if not order or (limit and total >= limit) then return nil end
         local ordered = {}
-        for position, index in ipairs(order) do ordered[position] = tour[index] end
-        tour = ordered
+        for position, index in ipairs(order) do ordered[position] = places[index] end
+        return ordered, total
     end
+    local tourSeconds
+    local function Reorder() tour, tourSeconds = Arrange(tour) end
     Reorder()
     local function Settled(without)
         for _, errand in ipairs(errands) do
@@ -826,21 +967,43 @@ local function PlanTrip(errands, start, network, sites)
     end
     if any then Reorder() end
 
-    -- every errand at the first place of the trip that can settle it
+    -- the places were picked without minding the order: try the other places for each one
+    if #tour <= EXACT_LIMIT then
+        for index = 1, #tour do
+            local assigned, own = Assign(tour), {}
+            for errand, at in pairs(assigned) do if at == index then own[#own + 1] = errand end end
+            local better, betterSeconds
+            for _, site in ipairs(own[1] and own[1].sites or {}) do
+                local fits = site ~= tour[index]
+                for _, place in ipairs(tour) do if place == site then fits = false end end
+                for _, errand in ipairs(own) do
+                    local can = false
+                    for _, candidate in ipairs(errand.sites) do if candidate == site then can = true break end end
+                    fits = fits and can
+                end
+                if fits then
+                    local places = {}
+                    for position, place in ipairs(tour) do places[position] = position == index and site or place end
+                    local ordered, seconds = Arrange(places, (betterSeconds or tourSeconds) - 1)
+                    if ordered then better, betterSeconds = ordered, seconds end
+                end
+            end
+            if better then tour, tourSeconds = better, betterSeconds end
+        end
+    end
+
+    -- every errand at the place of the trip that settles it
     local stops = {}
     for position, site in ipairs(tour) do
         stops[position] = { site = site, errands = {}, order = position, cost = 0,
             leg = LegBetween(position == 1 and "start" or tour[position - 1], site) }
     end
+    local assigned = Assign(tour)
     for _, errand in ipairs(errands) do
-        for _, stop in ipairs(stops) do
-            local fits = false
-            for _, candidate in ipairs(errand.sites) do if candidate == stop.site then fits = true break end end
-            if fits then
-                stop.errands[#stop.errands + 1] = errand
-                stop.cost = stop.cost + (errand.cost or 0)
-                break
-            end
+        local stop = stops[assigned[errand]]
+        if stop then
+            stop.errands[#stop.errands + 1] = errand
+            stop.cost = stop.cost + (errand.cost or 0)
         end
     end
     local seconds = 0
@@ -861,32 +1024,18 @@ function ProfRoute.Compute(entries)
     local sites = {}
     local result = { trips = {}, seconds = 0, cost = 0, stops = 0, flightCount = network.flightCount,
         professions = entries, time = time and time() or 0 }
-    local first = {}
-    local visitsByKey, longest = {}, 0
+    -- trip 1 now; another one only for what the first cannot settle (see Segments)
+    local start = PlayerPoint()
+    local plans = { { errands = {}, craft = {}, reach = {} } }
     for _, entry in ipairs(entries) do
         local list, visits = Errands(entry)
-        for _, errand in ipairs(list) do first[#first + 1] = errand end
-        -- a first visit at the current skill joins the first trip
-        if visits[1] and visits[1].at <= entry.from then
-            for _, errand in ipairs(SplitVisit(table.remove(visits, 1))) do first[#first + 1] = errand end
+        for index, trip in ipairs(Segments(entry, list, visits, sites)) do
+            plans[index] = plans[index] or { errands = {}, craft = {}, reach = {} }
+            local plan = plans[index]
+            for _, errand in ipairs(trip.errands) do plan.errands[#plan.errands + 1] = errand end
+            if trip.at then plan.craft[#plan.craft + 1] = { key = entry.key, to = trip.at } end
+            plan.reach[entry.key] = trip.reach
         end
-        visitsByKey[entry.key] = visits
-        longest = math.max(longest, #visits)
-    end
-    -- trip 1 now; trip n: craft every profession up to its next lesson, then the trainers
-    local start = PlayerPoint()
-    local plans = {}
-    plans[1] = { errands = first, craft = {} }
-    for index = 1, longest do
-        local errands, craft = {}, {}
-        for _, entry in ipairs(entries) do
-            local visit = visitsByKey[entry.key][index]
-            if visit then
-                for _, errand in ipairs(SplitVisit(visit)) do errands[#errands + 1] = errand end
-                craft[#craft + 1] = { key = entry.key, to = visit.at }
-            end
-        end
-        plans[#plans + 1] = { errands = errands, craft = craft }
     end
     -- crafting what is left after the last trip
     local finish = {}
@@ -900,8 +1049,8 @@ function ProfRoute.Compute(entries)
             local stops, seconds, missing = PlanTrip(trip.errands, start, network, sites)
             for _, step in ipairs(trip.craft) do
                 step.from = skill[step.key]
-                skill[step.key] = step.to
             end
+            for key, reach in pairs(trip.reach) do skill[key] = reach end
             local cost = 0
             for _, stop in ipairs(stops) do cost = cost + stop.cost end
             local entry = { index = #result.trips + 1, craft = trip.craft, stops = stops, seconds = seconds,
