@@ -503,6 +503,33 @@ function Route.Network()
 end
 
 --- Fastest way from one point to another: { mode, seconds, segments, ... } (see Leg).
+-- Travel time from the character to an NPC, kept while the character stays in the same zone
+local TRAVEL_SECONDS = 180
+local travel, travelStart, travelMap, travelAt = {}, nil, nil, 0
+
+--- Seconds from the character to an NPC (Prof.NPC), or nil when either position is not known.
+function Route.TravelTo(npc)
+    local now = GetTime and GetTime() or 0
+    local ok, mapID = pcall(C_Map.GetBestMapForUnit, "player")
+    if not ok then mapID = nil end
+    if mapID ~= travelMap or now - travelAt > TRAVEL_SECONDS then
+        travel, travelStart, travelMap, travelAt = {}, PlayerPoint(), mapID, now
+    end
+    if not travelStart or not npc.x or npc.x <= 0 then return nil end
+    local seconds = travel[npc.id]
+    if seconds == nil then
+        seconds = false
+        local zoneMap = ns.Map.MapForArea(npc.zoneID, npc.zone)
+        local point = zoneMap and Route.Point(zoneMap, npc.x / 100, npc.y / 100)
+        if point then
+            travelStart.hubs = nil -- they belong to the network of the moment
+            seconds = Leg(travelStart, point, Route.Network()).seconds
+        end
+        travel[npc.id] = seconds
+    end
+    return seconds or nil
+end
+
 function Route.Leg(from, to, network)
     return Leg(from, to, network)
 end
@@ -630,6 +657,29 @@ local function Errands(entry)
     return list, visits
 end
 
+--- A trainer visit as errands: ranks that come from a book or a quest go to their own NPC.
+local function SplitVisit(visit)
+    local list, ranks, cap = {}, {}, 1
+    for _, rank in ipairs(visit.ranks) do
+        local source = ns.Prof.RankSource(visit.key, rank.cap)
+        if source then
+            local items = {}
+            for _, bring in ipairs(source.bring or {}) do items[#items + 1] = { id = bring[1], n = bring[2], bring = true } end
+            list[#list + 1] = { kind = "rank", key = visit.key, rank = rank, cap = rank.cap, source = source, items = items,
+                cost = source.cost or 0 }
+        else
+            ranks[#ranks + 1] = rank
+            cap = math.max(cap, rank.cap)
+        end
+    end
+    for _, recipe in ipairs(visit.recipes) do cap = math.max(cap, math.min(300, (recipe.orange or 1) + 1)) end
+    if #ranks > 0 or #visit.recipes > 0 then
+        visit.ranks, visit.cap = ranks, cap
+        list[#list + 1] = visit
+    end
+    return list
+end
+
 --- Places where an errand can be done. Sites are shared between errands (same key).
 local function SitesFor(errand, sites)
     local Prof = ns.Prof
@@ -661,7 +711,9 @@ local function SitesFor(errand, sites)
     elseif errand.kind == "recipe" then
         for _, npc in ipairs(Prof.Vendors(errand.key, errand.recipe)) do NPCSite(npc) end
     elseif errand.kind == "train" then
-        for _, npc in ipairs(Prof.Trainers(errand.key, errand.cap)) do NPCSite(npc) end
+        for _, npc in ipairs(Prof.Trainers(errand.key, errand.cap, #errand.ranks > 0)) do NPCSite(npc) end
+    elseif errand.kind == "rank" then
+        for _, npc in ipairs(Prof.Trainers(errand.key, errand.cap, true)) do NPCSite(npc) end
     end
     return found
 end
@@ -816,7 +868,7 @@ function ProfRoute.Compute(entries)
         for _, errand in ipairs(list) do first[#first + 1] = errand end
         -- a first visit at the current skill joins the first trip
         if visits[1] and visits[1].at <= entry.from then
-            first[#first + 1] = table.remove(visits, 1)
+            for _, errand in ipairs(SplitVisit(table.remove(visits, 1))) do first[#first + 1] = errand end
         end
         visitsByKey[entry.key] = visits
         longest = math.max(longest, #visits)
@@ -830,7 +882,7 @@ function ProfRoute.Compute(entries)
         for _, entry in ipairs(entries) do
             local visit = visitsByKey[entry.key][index]
             if visit then
-                errands[#errands + 1] = visit
+                for _, errand in ipairs(SplitVisit(visit)) do errands[#errands + 1] = errand end
                 craft[#craft + 1] = { key = entry.key, to = visit.at }
             end
         end

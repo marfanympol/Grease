@@ -1708,6 +1708,21 @@ local function ToolText(step, withWhere)
     return text
 end
 
+local RouteUI = {} -- helpers of the professions page (one local: this file is near Lua's limit of 200)
+
+--- Tooltip lines with who to visit: name, zone, coordinates and travel time, the closest first.
+function RouteUI.NPCLines(npcs)
+    for index, npc in ipairs(npcs) do
+        if index > 6 then
+            DimLine(format(L.PROF_LEARN_MORE, #npcs - 6))
+            break
+        end
+        local where = npc.x and npc.x > 0 and format("%.1f, %.1f", npc.x, npc.y) or "?"
+        if npc.seconds then where = where .. "   " .. DIM_HEX .. ns.Route.FormatTime(npc.seconds) .. "|r" end
+        PairLine(RouteUI.NPCText(npc), where)
+    end
+end
+
 local function CraftReagents(entry)
     local parts = {}
     for _, reagent in ipairs(entry.via and entry.via.reagents or {}) do
@@ -1721,7 +1736,8 @@ local function PrepText(step)
     local text = format(L.PROF_PREP_SUB, step.quantity, CraftReagents({ via = step.recipe, crafts = step.crafts }))
     -- only when the profession window was read: otherwise "not known" is a guess
     if not step.recipe.known and profPlan and ns.ProfGame.Get(profPlan.key) then
-        text = text .. "  ·  " .. ACCENT_HEX .. L.PROF_PREP_LEARN .. "|r"
+        local npc = ns.Prof.Trainers(profPlan.key, min(300, (step.recipe.orange or 0) + 1))[1]
+        text = text .. "  ·  " .. ACCENT_HEX .. L.PROF_PREP_LEARN .. (npc and (": " .. RouteUI.NPCText(npc)) or "") .. "|r"
     end
     return text
 end
@@ -1743,8 +1759,11 @@ local function ProfStepTooltip(row, step)
         if profPlan and (profPlan.key == "Cooking" or profPlan.key == "First Aid") and step.rank.skill >= 125 then
             DimLine(L.PROF_TRAIN_SECONDARY)
         end
-        local trainer = profPlan and ns.Prof.Trainers(profPlan.key, step.rank.cap)[1]
-        if trainer then PairLine(L.PROF_SRC_TRAINER, trainer.name .. "  " .. DIM_HEX .. trainer.zone .. "|r") end
+        if profPlan then
+            local bring = RouteUI.BringText(ns.Prof.RankSource(profPlan.key, step.rank.cap))
+            if bring then DimLine(bring) end
+            RouteUI.NPCLines(ns.Prof.Trainers(profPlan.key, step.rank.cap, true))
+        end
         GameTooltip:AddLine(" ")
         GameTooltip:AddLine(L.PROF_CLICK_DETAILS, COLOR.accent[1], COLOR.accent[2], COLOR.accent[3])
         GameTooltip:Show()
@@ -1887,8 +1906,6 @@ end
 ------------------------------------------------------------------------
 -- Professions route (all the character's professions at once)
 ------------------------------------------------------------------------
-local RouteUI = {} -- helpers of the route view (one local: this file is near Lua's limit of 200)
-
 function RouteUI.ProfLabel(key)
     local info = ns.Prof.BY_KEY[key]
     return info and L[info.label] or key
@@ -1903,11 +1920,33 @@ function RouteUI.StopTitle(stop)
     return format("%s (%s)", auction and L.PROF_ROUTE_AUCTION or L.PROF_ROUTE_SUPPLIES, site.name)
 end
 
+--- "Cooking: Artisan, quest Clamlette Surprise", "First Aid: Expert, buy and use Expert First Aid - Under Wraps"
+function RouteUI.RankText(key, rank, source)
+    local text = format("%s: %s", RouteUI.ProfLabel(key), L[rank.label])
+    if not source then return text end
+    if source.how == "book" then return text .. ", " .. format(L.PROF_LEARN_BOOK, ns.Prof.ItemName(source.item)) end
+    return text .. ", " .. format(L.PROF_LEARN_QUEST, source.quest)
+end
+
+--- "Bring 12 x Giant Egg, 10 x Zesty Clam Meat", or nil.
+function RouteUI.BringText(source)
+    if not source or not source.bring then return nil end
+    local parts = {}
+    for _, bring in ipairs(source.bring) do parts[#parts + 1] = bring[2] .. " x " .. ns.Prof.ItemName(bring[1]) end
+    return format(L.PROF_LEARN_BRING, table.concat(parts, ", "))
+end
+
+--- "Timothy Worthington (Dustwallow Marsh)"
+function RouteUI.NPCText(npc)
+    return npc.zone and npc.zone ~= "" and format("%s (%s)", npc.name, npc.zone) or npc.name
+end
+
 function RouteUI.ErrandText(errand)
     local prof = RouteUI.ProfLabel(errand.key)
     if errand.kind == "ah" then return format(L.PROF_ROUTE_DO_AH, #errand.items, prof) end
     if errand.kind == "supplies" then return format(L.PROF_ROUTE_DO_SUPPLIES, #errand.items, prof) end
     if errand.kind == "recipe" then return format(L.PROF_ROUTE_DO_RECIPE, ns.Prof.ItemName(errand.items[1].id)) end
+    if errand.kind == "rank" then return RouteUI.RankText(errand.key, errand.rank, errand.source) end
     local parts = {}
     for _, rank in ipairs(errand.ranks or {}) do parts[#parts + 1] = L[rank.label] end
     if errand.recipes and #errand.recipes > 0 then parts[#parts + 1] = format(L.PROF_ROUTE_RECIPES, #errand.recipes) end
@@ -1947,7 +1986,7 @@ function RouteUI.RowTooltip(row, item)
             GameTooltip:AddLine(" ")
             GameTooltip:AddLine(RouteUI.ErrandText(errand), COLOR.accent[1], COLOR.accent[2], COLOR.accent[3], true)
             for _, entry in ipairs(errand.items or {}) do
-                PairLine(entry.n .. " x " .. ns.Prof.ItemName(entry.id), entry.cost and ns.Money(entry.cost) or (DIM_HEX .. L.NO_PRICE .. "|r"))
+                PairLine(entry.n .. " x " .. ns.Prof.ItemName(entry.id), entry.bring and L.PROF_LEARN_BRING_TAG or entry.cost and ns.Money(entry.cost) or (DIM_HEX .. L.NO_PRICE .. "|r"))
             end
             for _, recipe in ipairs(errand.recipes or {}) do
                 PairLine(ns.Prof.RecipeName(recipe), recipe.trainerCost and ns.Money(recipe.trainerCost) or "")
@@ -2133,6 +2172,77 @@ function RouteUI.Build(page)
     end
 end
 
+--- The learn view: every rank and recipe the plan still needs, and who to visit for each.
+function RouteUI.BuildLearn(page)
+    local columns = {
+        { title = L.PROF_LEARN_COL_WHAT, width = 270, text = function(row)
+            if row.kind == "rank" then
+                return IconText("Interface\\Icons\\INV_Misc_Book_09", ACCENT_HEX .. format(L.PROF_TRAIN, row.name) .. "|r")
+            end
+            return IconText(row.recipe.product and ns.ItemIcon(row.recipe.product) or "Interface\\Icons\\INV_Scroll_03", row.name)
+        end, sub = function(row)
+            if row.source then
+                return DIM_HEX .. (row.source.how == "book" and format(L.PROF_LEARN_BOOK, ns.Prof.ItemName(row.source.item))
+                    or format(L.PROF_LEARN_QUEST, row.source.quest)) .. "|r"
+            end
+            if row.kind == "rank" then return DIM_HEX .. format(L.PROF_LEARN_RANK, row.rank.level or 1, row.by) .. "|r" end
+            return DIM_HEX .. format(L.PROF_LEARN_USED, row.by) .. "|r"
+        end },
+        { title = L.PROF_LEARN_COL_WHEN, width = 90, text = function(row)
+            if profPlan and row.at <= profPlan.from then return GOOD_HEX .. L.PROF_LEARN_NOW .. "|r" end
+            return format(L.PROF_LEARN_AT, row.at)
+        end },
+        { title = L.PROF_LEARN_COL_WHO, width = 334, text = function(row)
+            local npc = row.npcs[1]
+            if npc then return RouteUI.NPCText(npc) end
+            if row.recipe then return WhereText(row.recipe) end
+            return BAD_HEX .. L.PROF_ROUTE_NOWHERE .. "|r"
+        end, sub = function(row)
+            local npc = row.npcs[1]
+            if not npc then return "" end
+            local text = npc.x and npc.x > 0 and format("/way %.1f %.1f", npc.x, npc.y) or ""
+            if npc.seconds then text = text .. "  ·  " .. ns.Route.FormatTime(npc.seconds) end
+            if #row.npcs > 1 then text = text .. "  ·  " .. format(L.PROF_LEARN_MORE, #row.npcs - 1) end
+            return DIM_HEX .. text .. "|r"
+        end },
+        { title = L.PROF_COL_COST, width = 100, justify = "RIGHT", text = function(row)
+            return row.cost and row.cost > 0 and ns.Money(row.cost) or ""
+        end },
+    }
+    page.learn = CreateList(page, columns, PROF_LIST_HEIGHT - AIM_H, PROF_WIDTH, 42)
+    page.learn:SetPoint("TOPLEFT", PROF_X, -(PROF_LIST_Y + AIM_H))
+    page.learn:Hide()
+    page.learn.onEnter = function(row, lesson)
+        if not GameTooltip then return end
+        AnchorTooltip(row, lesson.recipe and lesson.recipe.product or nil)
+        GameTooltip:AddLine(lesson.name, 1, 1, 1)
+        if lesson.recipe then PairLine(L.PROF_TT_SOURCE, WhereText(lesson.recipe)) end
+        local bring = RouteUI.BringText(lesson.source)
+        if bring then DimLine(bring) end
+        if #lesson.npcs > 0 then
+            GameTooltip:AddLine(" ")
+            RouteUI.NPCLines(lesson.npcs)
+            GameTooltip:AddLine(" ")
+            GameTooltip:AddLine(L.PROF_LEARN_CLICK, COLOR.accent[1], COLOR.accent[2], COLOR.accent[3])
+        end
+        GameTooltip:Show()
+    end
+    page.learn.onClick = function(lesson)
+        local npc = lesson.npcs[1]
+        if not npc then return end
+        if ns.Map.WaypointToNPC(npc) then
+            ns.Print(format(L.PROF_WAY_SET, npc.name, npc.zone, npc.x, npc.y))
+        else
+            ns.Print(format(L.PROF_WAY_NONE, npc.name))
+        end
+    end
+end
+
+function RouteUI.RefreshLearn(page)
+    local lessons = profPlan and ns.Prof.Lessons(profPlan, ns.db.profCharacter and ns.ItemCount or nil) or {}
+    page.learn:SetData(lessons, profPlan and L.PROF_LEARN_NONE or L.PROF_DONE)
+end
+
 --- The steps list of the professions page.
 function RouteUI.BuildSteps(page)
     -- steps
@@ -2164,6 +2274,11 @@ function RouteUI.BuildSteps(page)
             end,
             sub = function(step)
                 if step.kind == "train" then
+                    -- who to visit first: the closest one
+                    local npc = profPlan and ns.Prof.Trainers(profPlan.key, step.rank.cap, true)[1]
+                    if npc then
+                        return format(L.PROF_TRAIN_WHO, RouteUI.NPCText(npc), step.rank.skill, step.rank.level)
+                    end
                     return format(L.PROF_TRAIN_SUB, step.rank.skill, step.rank.level, step.at)
                 end
                 if step.kind == "tool" then
@@ -2405,7 +2520,11 @@ function RouteUI.BuildDetails(page)
             details.title:SetText(format(L.PROF_TRAIN, step.name))
             lines[#lines + 1] = format(L.PROF_TRAIN_SUB, step.rank.skill, step.rank.level, step.at)
             if key == "Cooking" or key == "First Aid" then lines[#lines + 1] = DIM_HEX .. L.PROF_TRAIN_SECONDARY .. "|r" end
-            places = Prof.Trainers(key, step.rank.cap)
+            local source = Prof.RankSource(key, step.rank.cap)
+            if source then lines[#lines + 1] = ACCENT_HEX .. RouteUI.RankText(key, step.rank, source) .. "|r" end
+            local bring = RouteUI.BringText(source)
+            if bring then lines[#lines + 1] = bring end
+            places = Prof.Trainers(key, step.rank.cap, true)
             details.placesTitle:SetText(format(L.PROF_DETAILS_TRAIN, step.rank.cap))
             details.altTitle:SetText("")
             details.alts:SetData({}, "")
@@ -2796,8 +2915,9 @@ local function BuildProfPage()
 
     page.viewChips = {}
     local viewPrevious
-    local viewLabels = { steps = L.PROF_VIEW_STEPS, shop = L.PROF_VIEW_SHOP, route = L.PROF_VIEW_ROUTE }
-    for _, view in ipairs({ "route", "shop", "steps" }) do
+    local viewLabels = { steps = L.PROF_VIEW_STEPS, shop = L.PROF_VIEW_SHOP, route = L.PROF_VIEW_ROUTE,
+        learn = L.PROF_VIEW_LEARN }
+    for _, view in ipairs({ "route", "learn", "shop", "steps" }) do
         local chip = CreateChip(page, viewLabels[view], function()
             profView = view
             UI.Refresh()
@@ -2961,6 +3081,7 @@ local function BuildProfPage()
     page.shop.onEnter = ShopTooltip
 
     RouteUI.Build(page)
+    RouteUI.BuildLearn(page)
 
     page.note = Text(page, "Small")
     page.note:SetPoint("TOPLEFT", PROF_X + 2, -(PROF_LIST_Y + PROF_LIST_HEIGHT + 7))
@@ -3321,6 +3442,8 @@ local function RefreshProf()
     page.steps:SetShown(profView == "steps")
     page.shop:SetShown(profView == "shop")
     page.route:SetShown(routing)
+    page.learn:SetShown(profView == "learn")
+    if profView == "learn" then RouteUI.RefreshLearn(page) end
     page.routeBar:SetShown(routing)
     page.aim:SetShown(not routing)
     if routing then RouteUI.Refresh(page) end

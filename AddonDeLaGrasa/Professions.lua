@@ -44,6 +44,30 @@ Prof.RANKS = {
 }
 Prof.TARGETS = { 75, 150, 225, 300 }
 
+-- Cooking and First Aid: Expert is a book a vendor sells, Artisan a quest (from skill 225, not 200)
+local SECONDARY_ARTISAN = { cap = 300, label = "RANK_4", skill = 225, level = 35 }
+local RANK_SOURCES = {
+    Cooking = {
+        [225] = { how = "book", item = 16072, cost = 10000 },
+        [300] = { how = "quest", quest = "Clamlette Surprise", bring = { { 12207, 12 }, { 7974, 10 }, { 8932, 20 } } },
+    },
+    ["First Aid"] = {
+        [225] = { how = "book", item = 16084, cost = 10000 },
+        [300] = { how = "quest", quest = "Triage" },
+    },
+}
+
+--- How a rank is learned when no trainer teaches it: { how = "book" / "quest", ... }, or nil.
+function Prof.RankSource(key, cap)
+    return RANK_SOURCES[key] and RANK_SOURCES[key][cap] or nil
+end
+
+--- A training rank (index in Prof.RANKS) as this profession has it.
+local function RankOf(key, index)
+    if index == 4 and RANK_SOURCES[key] then return SECONDARY_ARTISAN end
+    return Prof.RANKS[index]
+end
+
 ------------------------------------------------------------------------
 -- Recipes: Classic data corrected by what the game says
 ------------------------------------------------------------------------
@@ -688,7 +712,17 @@ function Prof.NPC(id)
         x = raw[3], y = raw[4], faction = raw[5] }
 end
 
---- Vendors of a recipe, the character's faction first and the other faction's left out.
+--- Adds the travel time from here to each NPC (npc.seconds, nil when a position is not known).
+local function AddTravel(list)
+    local TravelTo = ns.Route and ns.Route.TravelTo
+    if not TravelTo then return end
+    for _, npc in ipairs(list) do
+        local ok, seconds = pcall(TravelTo, npc)
+        npc.seconds = ok and seconds or nil
+    end
+end
+
+--- Vendors of a recipe, the closest first; the other faction's are left out.
 function Prof.Vendors(key, recipe)
     local entry = Prof.SourceOf(key, recipe)
     local list = {}
@@ -698,7 +732,9 @@ function Prof.Vendors(key, recipe)
         local npc = Prof.NPC(id)
         if npc and (npc.faction == "" or npc.faction == mine) then list[#list + 1] = npc end
     end
+    AddTravel(list)
     table.sort(list, function(a, b)
+        if a.seconds ~= b.seconds then return (a.seconds or huge) < (b.seconds or huge) end
         if (a.faction == mine) ~= (b.faction == mine) then return a.faction == mine end
         return a.name < b.name
     end)
@@ -746,25 +782,68 @@ function Prof.LearnWay(key, recipe, owned)
     return { how = "unknown" }
 end
 
---- Trainers of a profession that teach up to at least `cap`, the character's faction only.
-function Prof.Trainers(key, cap)
-    local list, mine = {}, PlayerFaction()
-    for _, pair in ipairs(ns.ProfTrainers and ns.ProfTrainers[key] or {}) do
-        if pair[2] >= cap then
-            local npc = Prof.NPC(pair[1])
+--- Who teaches a profession up to at least `cap`, the closest first, the character's faction only.
+-- forRank: who gives the rank with that cap, also the vendor of its book or its quest giver;
+-- otherwise only who teaches recipes.
+function Prof.Trainers(key, cap, forRank)
+    local list, best, mine = {}, nil, PlayerFaction()
+    local source = forRank and Prof.RankSource(key, cap)
+    local function Collect(least)
+        for _, entry in ipairs(ns.ProfTrainers and ns.ProfTrainers[key] or {}) do
+            local kind, fits = entry[3], nil
+            if source then
+                fits = kind and entry[2] == cap
+            else
+                fits = kind ~= "book" and kind ~= "quest" and entry[2] >= least
+            end
+            local npc = fits and Prof.NPC(entry[1])
             if npc and (npc.faction == "" or npc.faction == mine) then
-                npc.cap = pair[2]
+                npc.cap = entry[2]
                 list[#list + 1] = npc
+                best = max(best or 0, entry[2])
             end
         end
     end
-    -- the zone the character stands in first (the game names zones in English on this client)
-    local here = GetRealZoneText and GetRealZoneText() or nil
+    Collect(cap)
+    if #list == 0 and not forRank then
+        -- no trainer listed that high (Cooking's teach every trainer recipe): the highest there are
+        Collect(0)
+        for index = #list, 1, -1 do if list[index].cap < best then table.remove(list, index) end end
+    end
+    AddTravel(list)
     table.sort(list, function(a, b)
-        if here and (a.zone == here) ~= (b.zone == here) then return a.zone == here end
+        if a.seconds ~= b.seconds then return (a.seconds or huge) < (b.seconds or huge) end
         if a.cap ~= b.cap then return a.cap < b.cap end
         return a.name < b.name
     end)
+    return list
+end
+
+--- What a plan still has to learn, in order: ranks and recipes, each with who to visit.
+-- { { kind = "rank" / "recipe", at = skill needed, by = skill it is needed by, name, npcs (closest
+--     first), cost, rank, source, recipe, way }, ... }
+function Prof.Lessons(plan, owned)
+    local key, list, seen = plan.key, {}, {}
+    for _, step in ipairs(plan.steps) do
+        if step.kind == "train" then
+            local source = Prof.RankSource(key, step.rank.cap)
+            list[#list + 1] = { kind = "rank", at = step.rank.skill or 1, by = step.at, name = step.name, rank = step.rank,
+                source = source, cost = source and source.cost, npcs = Prof.Trainers(key, step.rank.cap, true) }
+        end
+        local recipe = step.recipe
+        if recipe and not recipe.known and not recipe.disenchant and not seen[recipe] then
+            seen[recipe] = true
+            local way = Prof.LearnWay(key, recipe, owned)
+            local npcs = {}
+            if way.how == "trainer" then
+                npcs = Prof.Trainers(key, min(300, (recipe.orange or 0) + 1))
+            elseif way.how == "vendor" or way.how == "favor" then
+                npcs = Prof.Vendors(key, recipe)
+            end
+            list[#list + 1] = { kind = "recipe", at = recipe.orange or 1, by = step.from, name = Prof.RecipeName(recipe),
+                recipe = recipe, way = way, cost = way.cost, npcs = npcs }
+        end
+    end
     return list
 end
 
@@ -1678,7 +1757,7 @@ function Prof.Build(key, from, to, last, options, result, candidates, CostAt, pe
     local final = {}
     for _, step in ipairs(withTraining) do
         for index = 2, #Prof.RANKS do
-            local rank = Prof.RANKS[index]
+            local rank = RankOf(key, index)
             local previousCap = Prof.RANKS[index - 1].cap
             if step.from <= previousCap and step.to > previousCap and not result["train" .. index] then
                 result["train" .. index] = true
@@ -1692,8 +1771,9 @@ function Prof.Build(key, from, to, last, options, result, candidates, CostAt, pe
     for index = 2, #Prof.RANKS do
         local previousCap = Prof.RANKS[index - 1].cap
         if from == previousCap and not result["train" .. index] then
-            table.insert(final, 1, { kind = "train", rank = Prof.RANKS[index], at = previousCap, cost = 0,
-                crafts = 0, name = L[Prof.RANKS[index].label], from = Prof.RANKS[index].skill, to = previousCap })
+            local rank = RankOf(key, index)
+            table.insert(final, 1, { kind = "train", rank = rank, at = previousCap, cost = 0,
+                crafts = 0, name = L[rank.label], from = rank.skill, to = previousCap })
             result["train" .. index] = true
         end
     end
